@@ -20,7 +20,7 @@ slowshell_registry::register_resources!(
   },
   renderables: Renderable {
     name: "widgets/sysmon".into(),
-    create: |_, _| Some(Box::new(widgets::SysmonWidget))
+    create: |_, _| Some(Box::new(widgets::SysmonWidget::default()))
   },
   styles: Style(include_str!("styles/widgets.icss").to_string()),
 );

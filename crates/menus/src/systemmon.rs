@@ -14,9 +14,14 @@ use slowshell_widgets::{
   set_sample_processes,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 const TICK: &str = "component/system-mon.tick";
 
-pub struct SystemMonRenderable;
+#[derive(Default)]
+pub struct SystemMonRenderable {
+  acquired: AtomicBool,
+}
 
 impl Renderable for SystemMonRenderable {
   fn events(&self, _store: &Store) -> Vec<EventFilter> {
@@ -24,12 +29,20 @@ impl Renderable for SystemMonRenderable {
   }
 
   fn initialize(&self, _config: &Config, store: &mut Store) -> Box<dyn std::any::Any + Send> {
-    set_sample_processes(store, true);
+    if store
+      .borrow::<slowshell_commons::system::SharedSystemState>()
+      .is_some()
+      && !self.acquired.swap(true, Ordering::Relaxed)
+    {
+      set_sample_processes(store, true);
+    }
     Box::new(())
   }
 
   fn close(&mut self, store: &mut Store) {
-    set_sample_processes(store, false);
+    if self.acquired.swap(false, Ordering::Relaxed) {
+      set_sample_processes(store, false);
+    }
   }
 
   fn view<'a>(

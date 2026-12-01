@@ -15,11 +15,11 @@ slowshell_registry::register_resources!(
   menu: Style(include_str!("./styles/menus.icss").into()),
   renderables: Renderable {
     name: "menus/system".into(),
-    create: |_, _| Some(Box::new(systemmon::SystemMonRenderable))
+    create: |_, _| Some(Box::new(systemmon::SystemMonRenderable::default()))
   },
   renderables: Renderable {
     name: "widgets/systemmon".into(),
-    create: |_, _| Some(Box::new(slowshell_widgets::SystemMonWidget))
+    create: |_, _| Some(Box::new(slowshell_widgets::SystemMonWidget::default()))
   },
   renderables: Renderable {
     name: "menus/actions".into(),

@@ -45,6 +45,7 @@ impl SystemItem {
 pub struct SystemMon {
   timer_fd: Option<i32>,
   shared: SharedSystemState,
+  sampling_processes: bool,
 }
 
 impl SystemMon {
@@ -52,6 +53,7 @@ impl SystemMon {
     Self {
       timer_fd: None,
       shared: slowshell_commons::system::shared(),
+      sampling_processes: false,
     }
   }
 }
@@ -68,11 +70,14 @@ impl Component for SystemMon {
   }
 
   fn watch(&mut self, store: &mut Store, options: Option<&ComponentOptions>) {
-    if options.and_then(|o| o.bool("processes")) == Some(true) {
-      self
-        .shared
-        .sample_processes
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let want_processes = options.and_then(|o| o.bool("processes")) == Some(true);
+    if want_processes != self.sampling_processes {
+      if want_processes {
+        self.shared.acquire_process_sampling();
+      } else {
+        self.shared.release_process_sampling();
+      }
+      self.sampling_processes = want_processes;
     }
 
     store.insert(self.shared.clone());
@@ -95,6 +100,10 @@ impl Component for SystemMon {
   }
 
   fn stop(&mut self, store: &Store, _options: Option<&ComponentOptions>) {
+    if self.sampling_processes {
+      self.shared.release_process_sampling();
+      self.sampling_processes = false;
+    }
     if let (Some(fd), Some(handle)) = (self.timer_fd.take(), store.borrow::<FdHandle>()) {
       handle.stop_timer(fd);
     }

@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicBool};
+use std::sync::{
+  Arc, Mutex, OnceLock,
+  atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessInfo {
@@ -27,15 +30,33 @@ pub struct SystemSnapshot {
 
 pub struct SystemState {
   pub snapshot: Mutex<Arc<SystemSnapshot>>,
-  pub sample_processes: AtomicBool,
+  pub process_consumers: AtomicUsize,
 }
 
 impl Default for SystemState {
   fn default() -> Self {
     Self {
       snapshot: Mutex::new(Arc::new(SystemSnapshot::default())),
-      sample_processes: AtomicBool::new(false),
+      process_consumers: AtomicUsize::new(0),
     }
+  }
+}
+
+impl SystemState {
+  pub fn acquire_process_sampling(&self) {
+    self.process_consumers.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn release_process_sampling(&self) {
+    let _ = self
+      .process_consumers
+      .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        Some(count.saturating_sub(1))
+      });
+  }
+
+  pub fn should_sample_processes(&self) -> bool {
+    self.process_consumers.load(Ordering::Relaxed) > 0
   }
 }
 

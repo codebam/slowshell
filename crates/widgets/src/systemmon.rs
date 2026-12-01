@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::Renderable;
 use iced::{
   Alignment, Color, Element, Length,
@@ -24,36 +26,48 @@ impl Default for SystemMonOptions {
   }
 }
 
-pub struct SystemMonWidget;
+#[derive(Default)]
+pub struct SystemMonWidget {
+  acquired: AtomicBool,
+}
 
 impl Renderable for SystemMonWidget {
   fn initialize(&self, _config: &Config, store: &mut Store) -> Box<dyn std::any::Any + Send> {
-    if SystemMonOptions::default().show_processes {
+    if SystemMonOptions::default().show_processes
+      && store.borrow::<SharedSystemState>().is_some()
+      && !self.acquired.swap(true, Ordering::Relaxed)
+    {
       set_sample_processes(store, true);
     }
     Box::new(())
   }
 
   fn close(&mut self, store: &mut Store) {
-    set_sample_processes(store, false);
+    if self.acquired.swap(false, Ordering::Relaxed) {
+      set_sample_processes(store, false);
+    }
   }
 
   fn view<'a>(
     &self,
     config: &'a Config,
     store: &'a Store,
-    _id: iced_exwlshell::reexport::IcedId,
-    _data: &'a dyn std::any::Any,
+    id: iced_exwlshell::reexport::IcedId,
+    data: &'a dyn std::any::Any,
   ) -> Element<'a, ItemMessage> {
+    let _ = id;
+    let _ = data;
     render_system_mon_widget(config, store, SystemMonOptions::default())
   }
 }
 
 pub fn set_sample_processes(store: &Store, enabled: bool) {
   if let Some(shared) = store.borrow::<SharedSystemState>() {
-    shared
-      .sample_processes
-      .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if enabled {
+      shared.acquire_process_sampling();
+    } else {
+      shared.release_process_sampling();
+    }
   }
 }
 

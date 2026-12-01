@@ -1094,7 +1094,10 @@ impl Renderable for NowplayingWidget {
 }
 
 // `interval`, `processes`, `max-processes`, `temp`.
-pub struct SysmonWidget;
+#[derive(Default)]
+pub struct SysmonWidget {
+  acquired: std::sync::atomic::AtomicBool,
+}
 
 const SYSMON_TICK: &str = "widgets/sysmon.tick";
 
@@ -1122,7 +1125,11 @@ impl Renderable for SysmonWidget {
 
     slowshell_services::system::ensure(store, Duration::from_secs(interval));
 
-    if options.and_then(|o| o.bool("processes")) == Some(true) {
+    if options.and_then(|o| o.bool("processes")) == Some(true)
+      && !self
+        .acquired
+        .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
       set_sample_processes(store, true);
     }
 
@@ -1151,7 +1158,12 @@ impl Renderable for SysmonWidget {
   }
 
   fn close(&mut self, store: &mut Store) {
-    set_sample_processes(store, false);
+    if self
+      .acquired
+      .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+      set_sample_processes(store, false);
+    }
   }
 
   fn view_with_options<'a>(

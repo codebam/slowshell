@@ -65,10 +65,7 @@ fn sample(
     0.0
   };
 
-  let processes: Vec<ProcessInfo> = if shared
-    .sample_processes
-    .load(std::sync::atomic::Ordering::Relaxed)
-  {
+  let processes: Vec<ProcessInfo> = if shared.should_sample_processes() {
     sys.refresh_processes_specifics(
       sysinfo::ProcessesToUpdate::All,
       true,
