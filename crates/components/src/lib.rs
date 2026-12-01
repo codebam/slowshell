@@ -281,11 +281,13 @@ pub(crate) fn format_local_time(format: &str, fallback: &str) -> String {
   }
 }
 
+#[cfg(any(test, feature = "audio", feature = "power"))]
 #[derive(Default)]
 pub(crate) struct ScrollAccumulator {
   accum: std::sync::Mutex<f32>,
 }
 
+#[cfg(any(test, feature = "audio", feature = "power"))]
 impl ScrollAccumulator {
   pub(crate) fn push(&self, delta: mouse::ScrollDelta, pixel_step: f32) -> i32 {
     match delta {
@@ -299,7 +301,7 @@ impl ScrollAccumulator {
         if !y.is_finite() || y == 0.0 || !pixel_step.is_finite() || pixel_step <= 0.0 {
           return 0;
         }
-        let mut accum = self.accum.lock().unwrap();
+        let mut accum = self.accum.lock().unwrap_or_else(|e| e.into_inner());
         *accum += y;
         let mut steps = 0;
         while *accum >= pixel_step {
