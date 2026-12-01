@@ -846,7 +846,6 @@ fn register_compositor(
   );
 }
 
-#[cfg_attr(not(feature = "panels"), allow(dead_code))]
 struct RenderableEntry {
   name: slowshell_core::types::Ustr,
   plugin_id: String,
@@ -858,32 +857,43 @@ fn renderable_entries() -> &'static Mutex<Vec<RenderableEntry>> {
   ENTRIES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-#[cfg(feature = "panels")]
-fn register_plugin_renderables(_config: &Config, store: &mut Store) {
+fn register_plugin_renderables(config: &Config, store: &mut Store) {
   use slowshell_plugin_abi::Context;
   use slowshell_widgets::Renderables;
 
-  let Some(table) = store.borrow_mut::<Renderables>() else {
+  if store.borrow::<Renderables>().is_none() {
     return;
+  }
+
+  let built: Vec<(slowshell_core::types::Ustr, Box<dyn slowshell_widgets::Renderable>)> = {
+    let entries = renderable_entries().lock().unwrap();
+    let _config_scope = state::ScopedConfig::current(config);
+    let _notifications_scope = state::notifications_scope(store);
+    let _store_scope = state::store_scope(store);
+
+    entries
+      .iter()
+      .map(|entry| {
+        let ctx = Context::new(host::host());
+        let _scope = PluginScope::enter(&entry.plugin_id);
+        let inner = entry.factory.create(&ctx);
+        (
+          entry.name.clone(),
+          Box::new(renderable::PluginRenderable::new(
+            entry.plugin_id.clone(),
+            inner,
+          )) as Box<dyn slowshell_widgets::Renderable>,
+        )
+      })
+      .collect()
   };
 
-  let entries = renderable_entries().lock().unwrap();
-  for entry in entries.iter() {
-    let ctx = Context::new(host::host());
-    let _scope = PluginScope::enter(&entry.plugin_id);
-    let inner = entry.factory.create(&ctx);
-    table.insert(
-      entry.name.clone(),
-      Box::new(renderable::PluginRenderable::new(
-        entry.plugin_id.clone(),
-        inner,
-      )),
-    );
+  if let Some(table) = store.borrow_mut::<Renderables>() {
+    for (name, renderable) in built {
+      table.insert(name, renderable);
+    }
   }
 }
-
-#[cfg(not(feature = "panels"))]
-fn register_plugin_renderables(_config: &Config, _store: &mut Store) {}
 
 struct DesktopEntry {
   name: slowshell_core::types::Ustr,

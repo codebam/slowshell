@@ -1,10 +1,7 @@
 use std::{
   any::Any,
   cell::RefCell,
-  sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-  },
+  sync::{Arc, Mutex},
   time::Duration,
 };
 
@@ -28,18 +25,11 @@ use crate::{
   host::host,
   render::{RenderCtx, render_nodes},
   state::{
-    PluginCalls, PluginScope, ScopedConfig, compositor_scope, notifications_scope, store_scope,
-    store_scope_mut, with_plugin_calls,
+    PluginCalls, PluginScope, ScopedConfig, ScopedOptions, next_instance_id, notifications_scope,
+    store_scope, store_scope_mut, with_plugin_calls,
   },
 };
 
-#[cfg(feature = "panels")]
-use crate::state::ScopedOptions;
-
-#[cfg_attr(not(feature = "panels"), allow(dead_code))]
-static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
-
-#[cfg_attr(not(feature = "panels"), allow(dead_code))]
 pub(crate) struct PluginRenderable {
   plugin_id: String,
   inner: RefCell<RenderableObjectBox>,
@@ -49,14 +39,13 @@ pub(crate) struct PluginRenderable {
   fds: Mutex<Vec<(i32, u32)>>,
 }
 
-#[cfg_attr(not(feature = "panels"), allow(dead_code))]
 impl PluginRenderable {
   pub(crate) fn new(plugin_id: String, inner: RenderableObjectBox) -> Self {
-    let id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_instance_id();
     Self {
       plugin_id,
       inner: RefCell::new(inner),
-      event_name: format!("component/plugin.{id}").into(),
+      event_name: format!("renderable/plugin.{id}").into(),
       options: Mutex::new(None),
       timers: Mutex::new(Vec::new()),
       fds: Mutex::new(Vec::new()),
@@ -97,13 +86,10 @@ impl Renderable for PluginRenderable {
   ) -> Option<ItemEffect> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope_mut(store);
     let options = self.take_options();
-    #[cfg(feature = "panels")]
     let _options_scope = ScopedOptions::current(options.as_deref());
-    let _ = &options;
 
     let targeted = match event {
       ListenerAction::Timer { name, .. } | ListenerAction::Signal { name, .. } => {
@@ -199,9 +185,7 @@ impl Renderable for PluginRenderable {
     self.set_options(options);
     let options = self.take_options();
 
-    #[cfg(feature = "panels")]
     let _options_scope = ScopedOptions::current(options.as_deref());
-    let _ = &options;
 
     self.initialize(config, store)
   }
@@ -209,7 +193,6 @@ impl Renderable for PluginRenderable {
   fn initialize(&self, config: &Config, store: &mut Store) -> Box<dyn Any + Send> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope_mut(store);
 
@@ -224,13 +207,10 @@ impl Renderable for PluginRenderable {
   fn update(&mut self, config: &Config, store: &mut Store, _data: &dyn Any) -> Option<ItemEffect> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope_mut(store);
     let options = self.take_options();
-    #[cfg(feature = "panels")]
     let _options_scope = ScopedOptions::current(options.as_deref());
-    let _ = &options;
 
     let ctx = Context::new(host());
     let effect = self.inner.borrow_mut().update(&ctx);
@@ -246,9 +226,7 @@ impl Renderable for PluginRenderable {
   fn handle_message(&mut self, message: &ItemMessage) -> Option<ItemEffect> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let options = self.take_options();
-    #[cfg(feature = "panels")]
     let _options_scope = ScopedOptions::current(options.as_deref());
-    let _ = &options;
     let ctx = Context::new(host());
     let message = message_to_abi(message);
     let effect = self.inner.borrow_mut().handle_message(&ctx, &message);
@@ -266,9 +244,7 @@ impl Renderable for PluginRenderable {
     self.set_options(options);
     let options = self.take_options();
 
-    #[cfg(feature = "panels")]
     let _options_scope = ScopedOptions::current(options.as_deref());
-    let _ = &options;
 
     self.view(config, store, id, data)
   }
@@ -282,7 +258,6 @@ impl Renderable for PluginRenderable {
   ) -> Element<'a, ItemMessage> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope(store);
 

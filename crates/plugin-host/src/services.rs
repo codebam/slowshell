@@ -17,7 +17,7 @@ use slowshell_plugin_abi::{
   RVec, SystemState, Theme, TrayItem, TrayPixmap, TrayState, Window, Workspace,
 };
 
-use crate::state::{current_compositor, current_config, current_store};
+use crate::state::{current_config, current_store};
 
 pub(crate) fn audio_state() -> Option<AudioState> {
   let store = current_store()?;
@@ -224,7 +224,10 @@ pub(crate) fn power_state() -> Option<PowerState> {
 }
 
 pub(crate) fn compositor_state() -> Option<CompositorState> {
-  let state = current_compositor()?;
+  let state = current_store()?
+    .borrow::<slowshell_compositor::CompositorStore>()?
+    .state()
+    .ok()?;
 
   let monitors: RVec<Monitor> = state
     .monitors

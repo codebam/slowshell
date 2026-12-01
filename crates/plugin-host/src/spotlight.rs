@@ -15,7 +15,7 @@ use slowshell_spotlight::{DisplayStyle, SpotlightAction, SpotlightActionDef, Spo
 #[cfg(feature = "spotlight")]
 use crate::{
   host::host,
-  state::{PluginScope, compositor_scope, notifications_scope, store_scope},
+  state::{PluginScope, notifications_scope, store_scope},
 };
 
 pub(crate) struct SpotlightEntry {
@@ -57,7 +57,6 @@ pub(crate) fn generate(entry_index: usize, query: &str, store: &Store) -> Vec<Sp
   };
 
   let _plugin_scope = PluginScope::enter(&entry.plugin_id);
-  let _compositor_scope = compositor_scope(store);
   let _notifications_scope = notifications_scope(store);
   let _store_scope = store_scope(store);
 

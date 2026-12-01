@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use iced::Element;
 use iced_exwlshell::reexport::{
   Anchor, BlurOption, IcedId, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
@@ -27,12 +25,10 @@ use crate::{
   render::{RenderCtx, render_nodes},
   renderable::{apply_plugin_calls, clear_plugin_calls},
   state::{
-    PluginScope, ScopedConfig, compositor_scope, notifications_scope, store_scope, store_scope_mut,
-    with_plugin_calls,
+    PluginScope, ScopedConfig, next_instance_id, notifications_scope, store_scope,
+    store_scope_mut, with_plugin_calls,
   },
 };
-
-static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct PluginDesktopItem {
   id: Ustr,
@@ -45,12 +41,12 @@ pub(crate) struct PluginDesktopItem {
 
 impl PluginDesktopItem {
   pub(crate) fn new(id: Ustr, plugin_id: String, inner: DesktopItemObjectBox) -> Self {
-    let instance = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    let instance = next_instance_id();
     Self {
       id,
       plugin_id,
       inner,
-      event_name: format!("component/plugin.{instance}").into(),
+      event_name: format!("desktop/plugin.{instance}").into(),
       timers: Vec::new(),
       fds: Vec::new(),
     }
@@ -169,7 +165,6 @@ impl DesktopItem for PluginDesktopItem {
   ) -> miette::Result<ItemEffect> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope_mut(store);
 
@@ -253,7 +248,6 @@ impl DesktopItem for PluginDesktopItem {
 
   fn handle_message(&mut self, store: Option<&mut Store>, message: &ItemMessage) -> ItemEffect {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _compositor_scope = store.as_deref().map(compositor_scope);
     let _notifications_scope = store.as_deref().map(notifications_scope);
     let _store_scope = store.as_deref().map(store_scope);
 
@@ -271,7 +265,6 @@ impl DesktopItem for PluginDesktopItem {
   ) -> Element<'a, ItemMessage> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope(store);
 
@@ -297,12 +290,12 @@ pub(crate) struct PluginDeployable {
 
 impl PluginDeployable {
   pub(crate) fn new(id: Ustr, plugin_id: String, inner: DeployableDesktopItemObjectBox) -> Self {
-    let instance = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    let instance = next_instance_id();
     Self {
       id,
       plugin_id,
       inner,
-      event_name: format!("component/plugin.{instance}").into(),
+      event_name: format!("deployer/plugin.{instance}").into(),
     }
   }
 }
@@ -324,7 +317,6 @@ impl DeployableDesktopItem for PluginDeployable {
   ) -> miette::Result<Option<DeployDesktopItemAction>> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope_mut(store);
 

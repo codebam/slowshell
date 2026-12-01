@@ -2,24 +2,23 @@ use std::{
   cell::RefCell,
   collections::HashMap,
   sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
 };
 
 use slowshell_commons::notifications::SharedNotificationState;
-use slowshell_compositor::{CompositorState, CompositorStore};
+use slowshell_compositor::CompositorState;
 use slowshell_config::Config;
-use slowshell_core::Store;
-use slowshell_core::listeners::Listeners;
+use slowshell_core::{
+  ActionDispatcher, Store, listeners::Listeners, types::PayloadBuilderRegistry,
+};
 use slowshell_plugin_abi::{
   ComponentFactoryBox, CompositorFactoryBox, ConfigParserBox, DeployableDesktopItemFactoryBox,
   DesktopItemFactoryBox, ForegroundServiceFactoryBox, PayloadFactoryBox, PayloadParserBox,
   QuickSettingsFactoryBox, RenderableFactoryBox, ServiceFactoryBox, SpotlightFactoryBox,
 };
-
-#[cfg(feature = "panels")]
-use slowshell_components::ComponentOptions;
+use slowshell_widgets::ComponentOptions;
 
 pub(crate) fn plugin_ids() -> &'static Mutex<Vec<String>> {
   static IDS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -133,9 +132,30 @@ pub(crate) fn with_plugin_persistence<R>(
   f(map)
 }
 
-pub(crate) fn flush_plugin_persistence(plugin_id: &str, map: &HashMap<String, String>) {
-  if let Err(e) = slowshell_core::persistence::save(persistence_file(plugin_id), map) {
+fn persistence_flush_lock() -> &'static Mutex<()> {
+  static FLUSH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+  FLUSH_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(crate) fn mutate_and_flush_plugin_persistence(
+  plugin_id: &str,
+  f: impl FnOnce(&mut HashMap<String, String>),
+) -> bool {
+  let _flush_guard = persistence_flush_lock().lock().unwrap();
+  let snapshot = {
+    let mut store = plugin_persistence().lock().unwrap();
+    let map = store.entry(plugin_id.to_owned()).or_insert_with(|| {
+      slowshell_core::persistence::load(persistence_file(plugin_id)).unwrap_or_default()
+    });
+    f(map);
+    map.clone()
+  };
+
+  if let Err(e) = slowshell_core::persistence::save(persistence_file(plugin_id), &snapshot) {
     eprintln!("[plugin:{plugin_id}] failed to persist state: {e}");
+    false
+  } else {
+    true
   }
 }
 
@@ -276,14 +296,27 @@ pub(crate) fn record_redraw() {
   });
 }
 
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_instance_id() -> u64 {
+  NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+enum StorePtr {
+  Shared(*const Store),
+  Mut(*mut Store),
+}
+
+type DispatchEntry = (ActionDispatcher, Option<Arc<PayloadBuilderRegistry>>);
+
 thread_local! {
   static CURRENT_CONFIG: RefCell<Option<*const Config>> = const { RefCell::new(None) };
-  static CURRENT_COMPOSITOR: RefCell<Option<*const CompositorState>> = const { RefCell::new(None) };
   static CURRENT_COMPOSITOR_STATE: RefCell<Option<*mut CompositorState>> = const { RefCell::new(None) };
   static CURRENT_NOTIFICATIONS: RefCell<Option<SharedNotificationState>> = const { RefCell::new(None) };
   static CURRENT_LISTENERS: RefCell<Option<*mut Listeners>> = const { RefCell::new(None) };
-  static CURRENT_STORE: RefCell<Option<*mut Store>> = const { RefCell::new(None) };
-  #[cfg(feature = "panels")]
+  static CURRENT_STORE: RefCell<Option<StorePtr>> = const { RefCell::new(None) };
+  static CURRENT_DISPATCHER: RefCell<Option<DispatchEntry>> = const { RefCell::new(None) };
   static CURRENT_OPTIONS: RefCell<Option<*const ComponentOptions>> = const { RefCell::new(None) };
 }
 
@@ -306,38 +339,6 @@ impl Drop for ScopedConfig {
 
 pub(crate) fn current_config() -> Option<&'static Config> {
   CURRENT_CONFIG
-    .with(|cell| *cell.borrow())
-    .map(|ptr| unsafe { &*ptr })
-}
-
-pub(crate) struct ScopedCompositor {
-  previous: Option<*const CompositorState>,
-}
-
-impl ScopedCompositor {
-  pub(crate) fn current(state: Option<&CompositorState>) -> Self {
-    let pointer = state.map(|state| state as *const CompositorState);
-    let previous =
-      CURRENT_COMPOSITOR.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), pointer));
-    Self { previous }
-  }
-}
-
-impl Drop for ScopedCompositor {
-  fn drop(&mut self) {
-    CURRENT_COMPOSITOR.with(|cell| *cell.borrow_mut() = self.previous);
-  }
-}
-
-pub(crate) fn compositor_scope(store: &Store) -> ScopedCompositor {
-  let state = store
-    .borrow::<CompositorStore>()
-    .and_then(|store| store.state().ok());
-  ScopedCompositor::current(state)
-}
-
-pub(crate) fn current_compositor() -> Option<&'static CompositorState> {
-  CURRENT_COMPOSITOR
     .with(|cell| *cell.borrow())
     .map(|ptr| unsafe { &*ptr })
 }
@@ -417,11 +418,11 @@ pub(crate) fn current_listeners() -> Option<*mut Listeners> {
 }
 
 pub(crate) struct ScopedStore {
-  previous: Option<*mut Store>,
+  previous: Option<StorePtr>,
 }
 
 impl ScopedStore {
-  pub(crate) fn current(store: *mut Store) -> Self {
+  fn current(store: StorePtr) -> Self {
     let previous =
       CURRENT_STORE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), Some(store)));
     Self { previous }
@@ -435,29 +436,65 @@ impl Drop for ScopedStore {
 }
 
 pub(crate) fn store_scope(store: &Store) -> ScopedStore {
-  ScopedStore::current(store as *const Store as *mut Store)
+  ScopedStore::current(StorePtr::Shared(store as *const Store))
 }
 
 pub(crate) fn store_scope_mut(store: &mut Store) -> ScopedStore {
-  ScopedStore::current(store as *mut Store)
+  ScopedStore::current(StorePtr::Mut(store as *mut Store))
 }
 
 pub(crate) fn current_store() -> Option<&'static Store> {
-  CURRENT_STORE
-    .with(|cell| *cell.borrow())
-    .map(|ptr| unsafe { &*ptr })
+  CURRENT_STORE.with(|cell| *cell.borrow()).map(|ptr| match ptr {
+    StorePtr::Shared(ptr) => unsafe { &*ptr },
+    StorePtr::Mut(ptr) => unsafe { &*ptr },
+  })
 }
 
 pub(crate) fn current_store_mut() -> Option<*mut Store> {
-  CURRENT_STORE.with(|cell| *cell.borrow())
+  CURRENT_STORE
+    .with(|cell| *cell.borrow())
+    .and_then(|ptr| match ptr {
+      StorePtr::Shared(_) => None,
+      StorePtr::Mut(ptr) => Some(ptr),
+    })
 }
 
-#[cfg(feature = "panels")]
+#[allow(dead_code)]
+pub(crate) struct ScopedDispatch {
+  previous: Option<DispatchEntry>,
+}
+
+#[allow(dead_code)]
+impl ScopedDispatch {
+  pub(crate) fn current(
+    dispatcher: Option<ActionDispatcher>,
+    builders: Option<Arc<PayloadBuilderRegistry>>,
+  ) -> Self {
+    let entry = dispatcher.map(|dispatcher| (dispatcher, builders));
+    let previous = CURRENT_DISPATCHER.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), entry));
+    Self { previous }
+  }
+}
+
+impl Drop for ScopedDispatch {
+  fn drop(&mut self) {
+    CURRENT_DISPATCHER.with(|cell| *cell.borrow_mut() = self.previous.take());
+  }
+}
+
+pub(crate) fn current_dispatcher_and_builders() -> Option<DispatchEntry> {
+  CURRENT_DISPATCHER.with(|cell| {
+    cell
+      .borrow()
+      .as_ref()
+      .map(|(dispatcher, builders)| (dispatcher.clone(), builders.clone()))
+  })
+}
+
 pub(crate) struct ScopedOptions {
   previous: Option<*const ComponentOptions>,
 }
 
-#[cfg(feature = "panels")]
 impl ScopedOptions {
   pub(crate) fn current(options: Option<&ComponentOptions>) -> Self {
     let pointer = options.map(|options| options as *const ComponentOptions);
@@ -466,19 +503,19 @@ impl ScopedOptions {
   }
 }
 
-#[cfg(feature = "panels")]
 impl Drop for ScopedOptions {
   fn drop(&mut self) {
     CURRENT_OPTIONS.with(|cell| *cell.borrow_mut() = self.previous);
   }
 }
 
-#[cfg(feature = "panels")]
 pub(crate) fn current_options() -> Option<&'static ComponentOptions> {
   CURRENT_OPTIONS
     .with(|cell| *cell.borrow())
     .map(|ptr| unsafe { &*ptr })
 }
+
+const MAX_CANVAS_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct CanvasPool {
   buffers: Vec<(Vec<u8>, usize)>,
@@ -501,8 +538,11 @@ pub(crate) fn reset_canvas_pool() {
 }
 
 pub(crate) fn canvas_alloc(width: u32, height: u32) -> Option<(*mut u8, usize, u64)> {
-  let len = width as usize * height as usize * 4;
-  if len == 0 {
+  if width == 0 || height == 0 {
+    return None;
+  }
+  let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+  if len > MAX_CANVAS_BYTES {
     return None;
   }
 
@@ -538,4 +578,42 @@ pub(crate) fn canvas_with<R>(id: u64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let (buffer, len) = pool.buffers.get(id as usize - 1)?;
     Some(f(&buffer[..*len]))
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn store_scope_separates_shared_and_mut_access() {
+    let mut store = Store::new();
+    store.insert(42u32);
+
+    {
+      let _shared = store_scope(&store);
+      assert_eq!(current_store().and_then(|s| s.borrow::<u32>()), Some(&42));
+      assert!(current_store_mut().is_none());
+    }
+
+    assert!(current_store().is_none());
+    assert!(current_store_mut().is_none());
+
+    {
+      let _mutable = store_scope_mut(&mut store);
+      assert_eq!(current_store().and_then(|s| s.borrow::<u32>()), Some(&42));
+      assert!(current_store_mut().is_some());
+    }
+
+    assert!(current_store().is_none());
+    assert!(current_store_mut().is_none());
+  }
+
+  #[test]
+  fn canvas_alloc_guards_zero_and_oversized() {
+    assert!(canvas_alloc(0, 10).is_none());
+    assert!(canvas_alloc(10, 0).is_none());
+    assert!(canvas_alloc(u32::MAX, u32::MAX).is_none());
+    assert!(canvas_alloc(5000, 5000).is_none());
+    assert!(canvas_alloc(4, 4).is_some());
+  }
 }

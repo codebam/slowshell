@@ -12,7 +12,7 @@ use slowshell_plugin_abi::{
 
 use crate::{
   host::host,
-  state::{PluginScope, compositor_scope, notifications_scope, store_scope},
+  state::{PluginScope, notifications_scope, store_scope},
 };
 
 pub(crate) struct PluginQuickSettingsProvider {
@@ -40,7 +40,6 @@ impl QuickSettingsProvider for PluginQuickSettingsProvider {
 
   fn tiles(&self, _config: &Config, store: &Store) -> Vec<QuickSettingsTile> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope(store);
 
@@ -50,7 +49,6 @@ impl QuickSettingsProvider for PluginQuickSettingsProvider {
 
   fn children(&self, _config: &Config, store: &Store, id: &str) -> Vec<QuickSettingsTile> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope(store);
 

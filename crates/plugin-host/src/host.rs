@@ -1,5 +1,5 @@
 use std::sync::{
-  OnceLock,
+  Arc, OnceLock,
   atomic::{AtomicU32, Ordering},
 };
 
@@ -10,8 +10,9 @@ use abi_stable::{
 use slowshell_commons::notifications::{NotificationImage, NotificationItem};
 use slowshell_config::style::new_default_style;
 use slowshell_core::{
-  ErasedEntry, StoreKey,
+  ActionDispatcher, ErasedEntry, StoreKey,
   listeners::{CompositorEvent, ListenerAction},
+  types::PayloadBuilderRegistry,
 };
 use slowshell_plugin_abi::{
   AudioState, BluetoothState, Color, ComponentFactoryBox, CompositorFactoryBox, CompositorState,
@@ -24,13 +25,10 @@ use slowshell_plugin_abi::{
 use crate::{
   services,
   state::{
-    Pending, current_plugin, current_store, current_store_mut, plugin_configs, record_fd,
-    record_redraw, record_timer, set_current_compositor_state,
+    Pending, current_options, current_plugin, current_store, current_store_mut, plugin_configs,
+    record_fd, record_redraw, record_timer, set_current_compositor_state,
   },
 };
-
-#[cfg(feature = "panels")]
-use crate::state::current_options;
 
 static NEXT_NOTIFICATION_ID: AtomicU32 = AtomicU32::new(1_000_000);
 
@@ -63,6 +61,24 @@ fn to_core_key(key: TypeKey) -> StoreKey {
   }
 }
 
+fn resolve_dispatcher_and_builders()
+-> Option<(ActionDispatcher, Option<Arc<PayloadBuilderRegistry>>)> {
+  if let Some(store) = current_store() {
+    let dispatcher = store.borrow::<ActionDispatcher>().cloned()?;
+    let builders = store.borrow::<Arc<PayloadBuilderRegistry>>().cloned();
+    return Some((dispatcher, builders));
+  }
+
+  if let Some(entry) = crate::state::current_dispatcher_and_builders() {
+    return Some(entry);
+  }
+
+  crate::service::current_dispatcher().map(|dispatcher| {
+    let builders = crate::service::current_builders();
+    (dispatcher, builders)
+  })
+}
+
 impl Host for HostImpl {
   fn log(&self, _level: i32, message: RString) {
     eprintln!("[plugin:{}] {message}", plugin_id());
@@ -73,55 +89,30 @@ impl Host for HostImpl {
   }
 
   fn option_str(&self, key: RStr<'_>) -> ROption<RString> {
-    #[cfg(feature = "panels")]
-    {
-      if let Some(options) = current_options()
-        && let Some(value) = options.str(&*key)
-      {
-        return ROption::RSome(RString::from(value));
-      }
-    }
-    let _ = key;
-    ROption::RNone
+    current_options()
+      .and_then(|options| options.str(&*key))
+      .map(RString::from)
+      .map_or(ROption::RNone, ROption::RSome)
   }
 
   fn option_f64(&self, key: RStr<'_>) -> ROption<f64> {
-    #[cfg(feature = "panels")]
-    {
-      if let Some(options) = current_options()
-        && let Some(value) = options.number(&*key)
-      {
-        return ROption::RSome(value as f64);
-      }
-    }
-    let _ = key;
-    ROption::RNone
+    current_options()
+      .and_then(|options| options.number(&*key))
+      .map(|value| value as f64)
+      .map_or(ROption::RNone, ROption::RSome)
   }
 
   fn option_i64(&self, key: RStr<'_>) -> ROption<i64> {
-    #[cfg(feature = "panels")]
-    {
-      if let Some(options) = current_options()
-        && let Some(value) = options.int(&*key)
-      {
-        return ROption::RSome(value as i64);
-      }
-    }
-    let _ = key;
-    ROption::RNone
+    current_options()
+      .and_then(|options| options.int(&*key))
+      .map(|value| value as i64)
+      .map_or(ROption::RNone, ROption::RSome)
   }
 
   fn option_bool(&self, key: RStr<'_>) -> ROption<bool> {
-    #[cfg(feature = "panels")]
-    {
-      if let Some(options) = current_options()
-        && let Some(value) = options.bool(&*key)
-      {
-        return ROption::RSome(value);
-      }
-    }
-    let _ = key;
-    ROption::RNone
+    current_options()
+      .and_then(|options| options.bool(&*key))
+      .map_or(ROption::RNone, ROption::RSome)
   }
 
   fn config_str(&self, key: RStr<'_>) -> ROption<RString> {
@@ -253,14 +244,24 @@ impl Host for HostImpl {
   }
 
   fn dispatch(&self, command: RStr<'_>) -> bool {
-    let Some(store) = current_store() else {
-      return crate::service::current_dispatcher()
-        .is_some_and(|dispatcher| dispatcher.dispatch(command.as_str()));
-    };
-    let Some(dispatcher) = store.borrow::<slowshell_core::ActionDispatcher>() else {
+    let Some(tokens) = slowshell_core::types::split_args(command.as_str()) else {
       return false;
     };
-    dispatcher.dispatch(command.as_str())
+    let Some((name, args)) = tokens.split_first() else {
+      return false;
+    };
+    let Some((dispatcher, builders)) = resolve_dispatcher_and_builders() else {
+      return false;
+    };
+
+    if let Some(payload) = builders
+      .as_deref()
+      .and_then(|registry| registry.build(name, args))
+    {
+      return dispatcher.dispatch_payload(name, Some(payload));
+    }
+
+    dispatcher.dispatch(name)
   }
 
   fn persistence_get(&self, key: RStr<'_>) -> ROption<RString> {
@@ -271,22 +272,16 @@ impl Host for HostImpl {
 
   fn persistence_set(&self, key: RStr<'_>, value: RStr<'_>) -> bool {
     let plugin_id = plugin_id();
-    let snapshot = crate::state::with_plugin_persistence(&plugin_id, |map| {
+    crate::state::mutate_and_flush_plugin_persistence(&plugin_id, |map| {
       map.insert(key.to_string(), value.to_string());
-      map.clone()
-    });
-    crate::state::flush_plugin_persistence(&plugin_id, &snapshot);
-    true
+    })
   }
 
   fn persistence_remove(&self, key: RStr<'_>) -> bool {
     let plugin_id = plugin_id();
-    let snapshot = crate::state::with_plugin_persistence(&plugin_id, |map| {
+    crate::state::mutate_and_flush_plugin_persistence(&plugin_id, |map| {
       map.remove(&*key);
-      map.clone()
-    });
-    crate::state::flush_plugin_persistence(&plugin_id, &snapshot);
-    true
+    })
   }
 
   fn notify(&self, notification: Notification) -> ROption<u32> {
@@ -344,6 +339,10 @@ impl Host for HostImpl {
   }
 
   fn store_insert(&self, key: TypeKey, value: ErasedValue) -> bool {
+    if key != value.key || value.ptr.is_null() {
+      return false;
+    }
+
     let Some(store) = current_store_mut() else {
       return false;
     };
@@ -582,11 +581,7 @@ impl Host for HostImpl {
 
   fn dispatch_payload(&self, name: RStr<'_>, payload: PayloadBox) -> bool {
     let payload = slowshell_core::types::PayloadBox::new(payload);
-    let Some(store) = current_store() else {
-      return crate::service::current_dispatcher()
-        .is_some_and(|dispatcher| dispatcher.dispatch_payload(name.as_str(), Some(payload)));
-    };
-    let Some(dispatcher) = store.borrow::<slowshell_core::ActionDispatcher>() else {
+    let Some((dispatcher, _)) = resolve_dispatcher_and_builders() else {
       return false;
     };
     dispatcher.dispatch_payload(name.as_str(), Some(payload))
@@ -623,5 +618,87 @@ impl Host for HostImpl {
         slowshell_commons::notch::shared().remove_status(name.as_str());
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use slowshell_core::{
+    Store,
+    listeners::ListenerAction,
+    message::Message,
+    types::{PayloadBox as CorePayloadBox, PayloadBuilder, PayloadBuilderArgs},
+  };
+
+  #[test]
+  fn store_insert_validates_key_and_mutability() {
+    let mut store = Store::new();
+    let host_impl = HostImpl;
+
+    {
+      let _shared = crate::state::store_scope(&store);
+      assert!(!host_impl.store_insert(TypeKey::of::<u32>(), ErasedValue::new(10u32)));
+    }
+
+    {
+      let _mut_scope = crate::state::store_scope_mut(&mut store);
+      assert!(!host_impl.store_insert(TypeKey::of::<u64>(), ErasedValue::new(10u32)));
+      assert!(host_impl.store_insert(TypeKey::of::<u32>(), ErasedValue::new(42u32)));
+    }
+
+    let got = store.erased_get(to_core_key(TypeKey::of::<u32>()));
+    assert!(got.is_some());
+  }
+
+  #[test]
+  fn dispatch_splits_command_args_and_runs_payload_builders() {
+    fn build(_: &str, args: PayloadBuilderArgs) -> Option<CorePayloadBox> {
+      args
+        .as_map()
+        .get("v")
+        .copied()
+        .map(|s| CorePayloadBox::new(s.to_owned()))
+    }
+
+    let (tx, mut rx) = futures_channel::mpsc::unbounded();
+    let mut registry = PayloadBuilderRegistry::new();
+    registry.register(PayloadBuilder {
+      commands: &["demo.cmd"],
+      build,
+    });
+
+    let mut store = Store::new();
+    store.insert(ActionDispatcher(tx));
+    store.insert(Arc::new(registry));
+
+    let _scope = crate::state::store_scope(&store);
+    let host_impl = HostImpl;
+
+    assert!(host_impl.dispatch(RStr::from_str("demo.cmd v=hello")));
+    match rx.try_recv().unwrap() {
+      Message::FdUpdate(ListenerAction::Payload { name, payload }) => {
+        assert_eq!(&*name, "demo.cmd");
+        assert_eq!(
+          payload
+            .as_ref()
+            .and_then(|p| p.as_this::<String>())
+            .map(String::as_str),
+          Some("hello")
+        );
+      }
+      other => panic!("unexpected message: {other:?}"),
+    }
+
+    assert!(host_impl.dispatch(RStr::from_str("plain.cmd")));
+    match rx.try_recv().unwrap() {
+      Message::FdUpdate(ListenerAction::Payload { name, payload }) => {
+        assert_eq!(&*name, "plain.cmd");
+        assert!(payload.is_none());
+      }
+      other => panic!("unexpected message: {other:?}"),
+    }
+
+    assert!(!host_impl.dispatch(RStr::from_str("demo.cmd \"unterminated")));
   }
 }

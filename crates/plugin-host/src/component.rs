@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use iced::Element;
 use slowshell_components::{Component, ComponentContext, ComponentOptions, spaced_component};
 use slowshell_config::Config;
@@ -19,12 +17,10 @@ use crate::{
   render::{RenderCtx, render_nodes},
   renderable::{apply_plugin_calls, clear_plugin_calls},
   state::{
-    PluginScope, ScopedConfig, ScopedOptions, compositor_scope, notifications_scope,
+    PluginScope, ScopedConfig, ScopedOptions, next_instance_id, notifications_scope,
     store_scope_mut, with_plugin_calls,
   },
 };
-
-static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct PluginComponent {
   plugin_id: String,
@@ -37,7 +33,7 @@ pub(crate) struct PluginComponent {
 
 impl PluginComponent {
   pub(crate) fn new(plugin_id: String, inner: ComponentObjectBox, hoverable: bool) -> Self {
-    let id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_instance_id();
     Self {
       plugin_id,
       inner,
@@ -66,7 +62,6 @@ impl Component for PluginComponent {
 
   fn check_view(&self, store: &Store, options: Option<&ComponentOptions>) -> bool {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = crate::state::store_scope(store);
     let _options_scope = ScopedOptions::current(options);
@@ -112,7 +107,6 @@ impl Component for PluginComponent {
   ) -> miette::Result<CoreEffect> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope_mut(store);
     let _options_scope = ScopedOptions::current(options);
@@ -197,7 +191,6 @@ impl Component for PluginComponent {
   ) -> Element<'a, ItemMessage> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = crate::state::store_scope(store);
     let _options_scope = ScopedOptions::current(options);

@@ -17,10 +17,7 @@ use slowshell_plugin_abi::{
 
 use crate::{
   host::host,
-  state::{
-    PluginScope, ScopedConfig, compositor_scope, notifications_scope, store_scope,
-    with_plugin_calls,
-  },
+  state::{PluginScope, ScopedConfig, notifications_scope, store_scope, with_plugin_calls},
 };
 
 pub(crate) struct PayloadEntry {
@@ -155,7 +152,6 @@ impl DesktopItem for PluginDispatcher {
     event: &ListenerAction,
   ) -> miette::Result<ItemEffect> {
     let _config_scope = ScopedConfig::current(config);
-    let _compositor_scope = compositor_scope(store);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope(store);
 
