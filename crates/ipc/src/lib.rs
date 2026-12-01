@@ -26,51 +26,61 @@ impl IpcListener {
         let _ = std::fs::remove_file(&path);
       }
 
-      let listener = UnixListener::bind(path);
+      match UnixListener::bind(path) {
+        Ok(listener) => {
+          for stream in listener.incoming() {
+            if let Ok(stream) = stream {
+              let tx = tx.clone();
+              let preg = Arc::clone(&preg);
+              std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream);
+                loop {
+                  let mut line = String::new();
 
-      if let Ok(listener) = listener {
-        for stream in listener.incoming() {
-          if let Ok(stream) = stream {
-            let mut reader = BufReader::new(stream);
-            loop {
-              let mut line = String::new();
+                  match reader.read_line(&mut line) {
+                    Ok(0) => break,
 
-              match reader.read_line(&mut line) {
-                Ok(0) => break,
+                    Ok(_) => {
+                      if let Ok(command) = Self::parse(&line) {
+                        println!("{command:?}");
 
-                Ok(_) => {
-                  if let Ok(command) = Self::parse(&line) {
-                    println!("{command:?}");
+                        match &*command.name {
+                          "exec" => {
+                            let payload = preg.build(&command.command, &command.args);
 
-                    match &*command.name {
-                      "exec" => {
-                        let payload = preg.build(&command.command, &command.args);
-
-                        if payload.is_some() || !command.args.is_empty() {
-                          let _ = tx.unbounded_send(Message::FdUpdate(ListenerAction::Payload {
-                            payload,
-                            name: command.command,
-                          }));
-                        } else {
-                          let _ = tx.unbounded_send(Message::FdUpdate(ListenerAction::Named(
-                            command.command,
-                          )));
+                            if payload.is_some() || !command.args.is_empty() {
+                              let _ = tx.unbounded_send(Message::FdUpdate(
+                                ListenerAction::Payload {
+                                  payload,
+                                  name: command.command,
+                                },
+                              ));
+                            } else {
+                              let _ = tx.unbounded_send(Message::FdUpdate(ListenerAction::Named(
+                                command.command,
+                              )));
+                            }
+                          }
+                          _ => {
+                            let _ =
+                              tx.unbounded_send(Message::FdUpdate(ListenerAction::Ipc(command)));
+                          }
                         }
                       }
-                      _ => {
-                        let _ = tx.unbounded_send(Message::FdUpdate(ListenerAction::Ipc(command)));
-                      }
+                    }
+
+                    Err(e) => {
+                      eprintln!("failed to read from ipc: {e}");
+                      break;
                     }
                   }
                 }
-
-                Err(e) => {
-                  eprintln!("failed to read from ipc: {e}");
-                  break;
-                }
-              }
+              });
             }
           }
+        }
+        Err(e) => {
+          eprintln!("failed to bind IPC socket: {e}");
         }
       }
     });
@@ -161,6 +171,8 @@ pub fn send(content: String) -> miette::Result<()> {
 
 pub fn ipc_sock_path() -> PathBuf {
   std::env::var("XDG_RUNTIME_DIR")
+    .ok()
+    .filter(|s| !s.is_empty())
     .map(PathBuf::from)
     .map(|p| p.join("slowshell.sock"))
     .unwrap_or(PathBuf::from("/tmp/slowshell.sock"))
