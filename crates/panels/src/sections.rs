@@ -59,7 +59,7 @@ impl DeployableDesktopItem for PanelDeloyer {
         let scope = payload.monitor.clone().unwrap_or(MonitorScope::PerMonitor);
         let panel = Panel::new(&*panel_name, position)
           .with_height(height)
-          .with_transparency(payload.enabled)
+          .with_transparency(payload.transparent)
           .with_scope(scope.clone());
 
         if let Some(panels) = store.borrow_mut::<PanelPositions>() {
@@ -84,14 +84,7 @@ impl DeployableDesktopItem for PanelDeloyer {
       | ListenerAction::Timer { name: n, .. }
         if n.as_ref() == "config.reload" =>
       {
-        let Some(new_configs) = config.typed::<PanelConfigs>().cloned() else {
-          return Ok(None);
-        };
-
-        if self.last_configs.is_empty() {
-          self.last_configs = new_configs;
-          return Ok(None);
-        }
+        let new_configs = config.typed::<PanelConfigs>().cloned().unwrap_or_default();
 
         let mut actions = Vec::new();
 

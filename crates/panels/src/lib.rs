@@ -12,7 +12,7 @@ pub use slowshell_commons::panels::{PanelEdge, PanelPositions};
 
 use std::{
   any::TypeId,
-  collections::HashMap,
+  collections::{HashMap, VecDeque},
   time::{Duration, Instant},
 };
 
@@ -249,7 +249,6 @@ impl Panel {
 
   fn remove_from_payload(&mut self, store: &mut Store, payload: &PanelComponentPayload) {
     let section = &payload.section;
-
     let label = payload.label.clone();
 
     let target = match &**section {
@@ -258,8 +257,17 @@ impl Panel {
       _ => &mut self.sections.center,
     };
 
-    if let Some(group) = target.iter_mut().find(|item| item.label() == &**section) {
-      if let Some(items) = group.group_items_mut() {
+    target.retain_mut(|item| {
+      if item.label() == &*label {
+        for sub_item in item.all_mut() {
+          if let Some(component) = &mut sub_item.component {
+            component.stop(store, sub_item.options.as_ref());
+          }
+        }
+        return false;
+      }
+
+      if let PanelItemCell::Group { items, prefix, .. } = item {
         items.retain_mut(|sub_item| {
           if sub_item.label == &*label {
             if let Some(component) = &mut sub_item.component {
@@ -270,22 +278,10 @@ impl Panel {
             true
           }
         });
+        return !items.is_empty() || prefix.is_some();
       }
 
-      return;
-    }
-
-    target.retain_mut(|item| {
-      if item.label() == &*label {
-        for sub_item in item.all_mut() {
-          if let Some(component) = &mut sub_item.component {
-            component.stop(store, sub_item.options.as_ref());
-          }
-        }
-        false
-      } else {
-        true
-      }
+      true
     });
   }
 
@@ -319,9 +315,12 @@ impl Panel {
     let mut changed = false;
     let mut new_cells = Vec::new();
     let old_cells = std::mem::take(section_list);
-    let mut old_map: HashMap<String, PanelItemCell> = HashMap::new();
+    let mut old_map: HashMap<String, VecDeque<PanelItemCell>> = HashMap::new();
     for cell in old_cells {
-      old_map.insert(cell.label().to_string(), cell);
+      old_map
+        .entry(cell.label().to_string())
+        .or_default()
+        .push_back(cell);
     }
 
     for conf_comp in new_components {
@@ -333,7 +332,7 @@ impl Panel {
           menu: group_menu,
           ..
         } => {
-          let mut old_cell = old_map.remove(&label);
+          let mut old_cell = pop_queued(&mut old_map, &label);
           let (existing_items, existing_prefix, existing_menu) = match old_cell.take() {
             Some(PanelItemCell::Group {
               items,
@@ -360,16 +359,19 @@ impl Panel {
             changed = true;
           }
 
-          let mut old_item_map: HashMap<String, PanelItem> = HashMap::new();
+          let mut old_item_map: HashMap<String, VecDeque<PanelItem>> = HashMap::new();
           for item in existing_items {
-            old_item_map.insert(item.label.clone(), item);
+            old_item_map
+              .entry(item.label.clone())
+              .or_default()
+              .push_back(item);
           }
 
           let mut new_group_items = Vec::new();
           for item_conf in group_items {
             let item_label = item_conf.label();
             let new_options: Option<ComponentOptions> = item_conf.options().map(|o| o.into());
-            if let Some(mut existing) = old_item_map.remove(&item_label) {
+            if let Some(mut existing) = pop_queued(&mut old_item_map, &item_label) {
               if existing.options != new_options {
                 existing.options = new_options;
                 if let Some(comp) = &mut existing.component {
@@ -399,11 +401,13 @@ impl Panel {
             }
           }
 
-          for (_, mut old_item) in old_item_map {
-            if let Some(comp) = &mut old_item.component {
-              comp.stop(store, old_item.options.as_ref());
+          for (_, queue) in old_item_map {
+            for mut old_item in queue {
+              if let Some(comp) = &mut old_item.component {
+                comp.stop(store, old_item.options.as_ref());
+              }
+              changed = true;
             }
-            changed = true;
           }
 
           let new_prefix_item = if let Some(p_conf) = group_prefix {
@@ -458,7 +462,7 @@ impl Panel {
         }
         _ => {
           let new_options: Option<ComponentOptions> = conf_comp.options().map(|o| o.into());
-          if let Some(old_cell) = old_map.remove(&label) {
+          if let Some(old_cell) = pop_queued(&mut old_map, &label) {
             match old_cell {
               PanelItemCell::Item(mut item) => {
                 if item.options != new_options {
@@ -523,10 +527,12 @@ impl Panel {
       }
     }
 
-    for (_, cell) in old_map {
-      for mut item in cell.into_all() {
-        if let Some(comp) = &mut item.component {
-          comp.stop(store, item.options.as_ref());
+    for (_, queue) in old_map {
+      for cell in queue {
+        for mut item in cell.into_all() {
+          if let Some(comp) = &mut item.component {
+            comp.stop(store, item.options.as_ref());
+          }
         }
       }
       changed = true;
@@ -833,7 +839,7 @@ impl Panel {
         main
       }
 
-      _ => Space::new().into(),
+      _ => return Space::new().into(),
     };
 
     if is_bare {
@@ -967,6 +973,13 @@ impl Panel {
       panels.remove(&self.name);
     }
     self.hidden = true;
+    self.hovered = false;
+    self.autohide_anim = None;
+    self.autohide_settle = false;
+    if self.autohide {
+      self.autohide_current = 1.0;
+      self.autohide_target = 1.0;
+    }
     ItemEffect::ReallyHide
   }
 
@@ -985,8 +998,23 @@ impl Panel {
       );
     }
     self.hidden = false;
+    if self.autohide {
+      self.autohide_anim = None;
+      self.autohide_settle = false;
+      self.autohide_current = if self.hovered { 0.0 } else { 1.0 };
+      self.autohide_target = self.autohide_current;
+    }
     ItemEffect::Show
   }
+}
+
+fn pop_queued<T>(map: &mut HashMap<String, VecDeque<T>>, key: &str) -> Option<T> {
+  let queue = map.get_mut(key)?;
+  let item = queue.pop_front();
+  if queue.is_empty() {
+    map.remove(key);
+  }
+  item
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1033,11 +1061,16 @@ fn classify_evnet(prefix: &str, event: &ListenerAction) -> PanelEventKind {
 
 fn handle_panel_config_reload(panel: &mut Panel, config: &Config, store: &mut Store) -> ItemEffect {
   let mut need_resubscribe = false;
+  let mut window_changed = false;
 
   if let Some(configs) = config.typed::<PanelConfigs>()
     && let Some(conf) = configs.get(&*panel.name)
   {
     let old_edge = panel.edge();
+    let old_autohide = panel.autohide;
+    let old_overlay = panel.overlay;
+    let old_trigger = panel.trigger;
+
     panel.height = conf.height.unwrap_or(32);
     panel.position = conf.position;
     panel.transparent = conf.transparent;
@@ -1046,8 +1079,21 @@ fn handle_panel_config_reload(panel: &mut Panel, config: &Config, store: &mut St
     if let Some(trigger) = conf.autohide_trigger {
       panel.trigger = trigger as i32;
     }
-    if let Some(panels) = store.borrow_mut::<PanelPositions>()
+
+    if old_autohide != panel.autohide {
+      panel.autohide_anim = None;
+      panel.autohide_settle = false;
+      panel.autohide_current = if panel.autohide && !panel.hovered {
+        1.0
+      } else {
+        0.0
+      };
+      panel.autohide_target = panel.autohide_current;
+    }
+
+    if !panel.hidden
       && old_edge != panel.edge()
+      && let Some(panels) = store.borrow_mut::<PanelPositions>()
     {
       panels.set(
         panel.name.clone(),
@@ -1055,6 +1101,11 @@ fn handle_panel_config_reload(panel: &mut Panel, config: &Config, store: &mut St
         scope_monitors(&panel.scope),
       );
     }
+
+    window_changed = old_edge != panel.edge()
+      || old_autohide != panel.autohide
+      || old_overlay != panel.overlay
+      || old_trigger != panel.trigger;
 
     let left_changed = panel.diff_section(
       "left",
@@ -1081,6 +1132,18 @@ fn handle_panel_config_reload(panel: &mut Panel, config: &Config, store: &mut St
 
   if need_resubscribe {
     ItemEffect::Subscribe(panel.all_events())
+  } else if window_changed {
+    let collapsed = panel.autohide && !panel.hovered;
+    ItemEffect::UpdateWindow(WindowSettings {
+      margin: Some(if collapsed {
+        panel.collapsed_margin()
+      } else {
+        (0, 0, 0, 0)
+      }),
+      exclusive_zone: Some(panel.exclusive_zone(collapsed)),
+      size: Some(panel.size()),
+      anchor: Some(panel.position.anchor()),
+    })
   } else {
     ItemEffect::Redraw
   }
@@ -1172,11 +1235,11 @@ impl DesktopItem for Panel {
         if let ListenerAction::Payload { payload, .. } = event
           && let Some(p) = payload
         {
-          self.add_item_from_payload(
-            store,
-            p.as_this::<PanelComponentPayload>()
-              .expect("wrong panel payload"),
-          );
+          if let Some(p) = p.as_this::<PanelComponentPayload>() {
+            self.add_item_from_payload(store, p);
+          } else {
+            eprintln!("[panel] ignoring invalid payload for {}.add", self.event_prefix);
+          }
         }
         ItemEffect::Subscribe(self.all_events())
       }
@@ -1184,46 +1247,54 @@ impl DesktopItem for Panel {
         if let ListenerAction::Payload { payload, .. } = event
           && let Some(p) = payload
         {
-          self.remove_from_payload(
-            store,
-            p.as_this::<PanelComponentPayload>()
-              .expect("wrong panel payload"),
-          );
+          if let Some(p) = p.as_this::<PanelComponentPayload>() {
+            self.remove_from_payload(store, p);
+          } else {
+            eprintln!("[panel] ignoring invalid payload for {}.remove", self.event_prefix);
+          }
         }
         ItemEffect::Subscribe(self.all_events())
       }
       PanelEventKind::Configure => {
-        if let ListenerAction::Payload { name, payload } = event
+        if let ListenerAction::Payload { payload, .. } = event
           && let Some(p) = payload
         {
-          self.configure_from_payload(p.as_this::<PanelPayload>().expect("wrong panel payload"));
-
-          if let Some(panels) = store.borrow_mut::<PanelPositions>() {
-            let height = self.height;
-            panels.remove(&**name);
-            panels.set(
-              name.clone(),
-              match self.position {
-                Position::Bottom => PanelEdge::Bottom { height },
-                Position::Top => PanelEdge::Top { height },
-                Position::Left => PanelEdge::Left { width: height },
-                Position::Right => PanelEdge::Right { width: height },
-              },
-              scope_monitors(&self.scope),
+          if let Some(p) = p.as_this::<PanelPayload>() {
+            self.configure_from_payload(p);
+          } else {
+            eprintln!(
+              "[panel] ignoring invalid payload for {}.configure",
+              self.event_prefix
             );
           }
         }
         if !self.enabled {
+          self.hidden = true;
+          if let Some(panels) = store.borrow_mut::<PanelPositions>() {
+            panels.remove(&self.name);
+          }
           ItemEffect::Hide
         } else {
-          ItemEffect::Redraw
+          self.hidden = false;
+          let edge = self.edge();
+          if let Some(panels) = store.borrow_mut::<PanelPositions>() {
+            panels.set(self.name.clone(), edge, scope_monitors(&self.scope));
+          }
+          ItemEffect::UpdateWindow(WindowSettings {
+            margin: Some(if self.autohide && !self.hovered {
+              self.collapsed_margin()
+            } else {
+              (0, 0, 0, 0)
+            }),
+            exclusive_zone: Some(self.exclusive_zone(self.autohide && !self.hovered)),
+            size: Some(self.size()),
+            anchor: Some(self.position.anchor()),
+          })
         }
       }
       PanelEventKind::Destroy => {
-        if let ListenerAction::Named(name) = event
-          && let Some(panels) = store.borrow_mut::<PanelPositions>()
-        {
-          panels.remove(&**name);
+        if let Some(panels) = store.borrow_mut::<PanelPositions>() {
+          panels.remove(&self.name);
         }
         for item in self.items_mut() {
           for sub_item in item.all_mut() {
@@ -1267,14 +1338,16 @@ impl DesktopItem for Panel {
         {
           if matches!(comp_effect, ItemEffect::Subscribe(_)) {
             resubscribe = true;
-          } else {
+          } else if matches!(effect, ItemEffect::None)
+            || (matches!(effect, ItemEffect::Redraw) && !matches!(comp_effect, ItemEffect::Redraw))
+          {
             effect = comp_effect;
           }
         }
       }
     }
 
-    if resubscribe {
+    if resubscribe && matches!(effect, ItemEffect::None | ItemEffect::Redraw) {
       effect = ItemEffect::Subscribe(self.all_events());
     }
 
@@ -1517,5 +1590,128 @@ mod tests {
     map.insert("bare".into(), Value::Bool(true));
     let opts = ComponentOptions::from(map);
     assert_eq!(opts.bool("bare"), Some(true));
+  }
+
+  #[test]
+  fn build_panel_payload_defaults_enabled_and_parses_options() {
+    let create_args = [Ustr::from("name=top")];
+    let create = payload::build_panel_payload(
+      "panel.create",
+      slowshell_core::types::PayloadBuilderArgs(&create_args),
+    )
+    .expect("create payload");
+    let parsed = create.as_this::<PanelPayload>().unwrap();
+    assert!(parsed.enabled);
+    assert!(!parsed.transparent);
+
+    let add_args = [
+      Ustr::from("section=right"),
+      Ustr::from("label=clock"),
+      Ustr::from("options=format=%H:%M, interval=5"),
+    ];
+    let add = payload::build_panel_payload(
+      "panel.top.add",
+      slowshell_core::types::PayloadBuilderArgs(&add_args),
+    )
+    .expect("add payload");
+    let comp = add.as_this::<PanelComponentPayload>().unwrap();
+    let opts = comp.options.as_ref().unwrap();
+    assert_eq!(opts.str("format"), Some("%H:%M"));
+    assert_eq!(opts.str("interval"), Some("5"));
+  }
+
+  #[test]
+  fn diff_section_reuses_duplicate_labels_and_remove_handles_groups() {
+    let mut store = Store::new();
+    let mut panel = Panel::new("top", Position::Top)
+      .with_item("left", "separator", None, None)
+      .with_item("left", "separator", None, None)
+      .with_group(
+        "right",
+        "status",
+        None,
+        vec![("clock", None, None), ("audio", None, None)],
+        None::<(&str, Option<Box<dyn Component>>, Option<ComponentOptions>)>,
+      );
+
+    let unchanged = panel.diff_section(
+      "left",
+      Some(&vec![
+        PanelConfigComponent::Named("separator".into()),
+        PanelConfigComponent::Named("separator".into()),
+      ]),
+      &mut store,
+    );
+    assert!(!unchanged);
+    assert_eq!(panel.sections.left.len(), 2);
+
+    panel.remove_from_payload(
+      &mut store,
+      &PanelComponentPayload {
+        section: "right".into(),
+        label: "clock".into(),
+        component: None,
+        options: None,
+      },
+    );
+    assert_eq!(panel.sections.right.len(), 1);
+    assert_eq!(panel.sections.right[0].all().count(), 1);
+
+    panel.remove_from_payload(
+      &mut store,
+      &PanelComponentPayload {
+        section: "right".into(),
+        label: "audio".into(),
+        component: None,
+        options: None,
+      },
+    );
+    assert!(panel.sections.right.is_empty());
+  }
+
+  #[test]
+  fn configure_and_destroy_key_panel_positions_by_panel_name() {
+    let config = Config::default();
+    let mut store = Store::new();
+    store.insert(PanelPositions::new());
+
+    let mut panel = Panel::new("top", Position::Top);
+    let _ = panel.initialize(&mut store);
+    assert!(store.borrow::<PanelPositions>().unwrap().get("top").is_some());
+
+    let _ = panel
+      .update(
+        &config,
+        &mut store,
+        &ListenerAction::Payload {
+          name: "panel.top.configure".into(),
+          payload: Some(slowshell_core::types::PayloadBox::new(PanelPayload {
+            height: 44,
+            position: Position::Bottom,
+            monitor: None,
+            enabled: true,
+            transparent: false,
+            name: None,
+          })),
+        },
+      )
+      .unwrap();
+
+    let positions = store.borrow::<PanelPositions>().unwrap();
+    assert_eq!(
+      positions.get("top"),
+      Some(&PanelEdge::Bottom { height: 44 })
+    );
+    assert!(positions.get("panel.top.configure").is_none());
+
+    let effect = panel
+      .update(
+        &config,
+        &mut store,
+        &ListenerAction::Named("panel.top.destroy".into()),
+      )
+      .unwrap();
+    assert_eq!(effect, ItemEffect::ReallyDestroy);
+    assert!(store.borrow::<PanelPositions>().unwrap().get("top").is_none());
   }
 }

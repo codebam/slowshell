@@ -42,57 +42,65 @@ impl Default for PanelComponentPayload {
 
 pub(crate) fn build_panel_payload(command: &str, args: PayloadBuilderArgs) -> Option<PayloadBox> {
   if command == "panel.create" || command.ends_with(".configure") {
-    return Some(PayloadBox::new(
-      Some(args.as_map())
-        .and_then(|x| {
-          Some(PanelPayload {
-            height: x.get("height").cloned().and_then(|x| x.parse().ok()).unwrap_or(32),
-            enabled: x.get("enabled").map(|x| *x == "true").unwrap_or(false),
-            transparent: x.get("transparent").map(|x| *x == "true").unwrap_or(false),
-            monitor: x.get("monitor").map(|x| {
-              if *x == "*" {
-                MonitorScope::PerMonitor
-              } else {
-                MonitorScope::Single(Some(x.into()))
-              }
-            }),
-            name: if command == "panel.create" {
-              Some(x.get("name").map(Ustr::from)?)
-            } else {
-              None
-            },
-            position: x
-              .get("position")
-              .and_then(|s| Position::from_str(&**s))
-              .unwrap_or(Position::Top),
-          })
-        })
-        .unwrap_or_default(),
-    ));
+    let map = args.as_map();
+    let name = if command == "panel.create" {
+      Some(Ustr::from(*map.get("name")?))
+    } else {
+      None
+    };
+
+    return Some(PayloadBox::new(PanelPayload {
+      height: map
+        .get("height")
+        .and_then(|x| x.parse::<u32>().ok())
+        .unwrap_or(32)
+        .max(1),
+      enabled: map
+        .get("enabled")
+        .map(|x| *x != "false" && *x != "#false" && *x != "0")
+        .unwrap_or(true),
+      transparent: map
+        .get("transparent")
+        .map(|x| *x == "true" || *x == "#true" || *x == "1")
+        .unwrap_or(false),
+      monitor: map.get("monitor").map(|x| {
+        if *x == "*" {
+          MonitorScope::PerMonitor
+        } else {
+          MonitorScope::Single(Some(x.into()))
+        }
+      }),
+      name,
+      position: map
+        .get("position")
+        .and_then(|s| Position::from_str(&**s))
+        .unwrap_or(Position::Top),
+    }));
   }
   if command.ends_with(".add") || command.ends_with(".remove") {
-    return Some(PayloadBox::new(
-      Some(args.as_map())
-        .and_then(|x| {
-          Some(PanelComponentPayload {
-            component: x.get("component").map(Ustr::from),
-            label: x.get("label").map(Ustr::from)?,
-            options: x.get("options").map(|options_string| {
-              let mut hashmap: HashMap<Ustr, Value> = HashMap::new();
+    let map = args.as_map();
+    let label = Ustr::from(*map.get("label")?);
+    let section = Ustr::from(*map.get("section")?);
 
-              for group in options_string.split(",") {
-                if let Some((k, v)) = group.split_once("") {
-                  hashmap.insert(k.into(), v.into());
-                }
-              }
+    return Some(PayloadBox::new(PanelComponentPayload {
+      component: map.get("component").map(Ustr::from),
+      label,
+      options: map.get("options").map(|options_string| {
+        let mut hashmap: HashMap<Ustr, Value> = HashMap::new();
 
-              ComponentOptions::from(hashmap)
-            }),
-            section: x.get("section").map(Ustr::from)?,
-          })
-        })
-        .unwrap_or_default(),
-    ));
+        for group in options_string.split(',') {
+          if let Some((k, v)) = group.split_once('=') {
+            let k = k.trim();
+            if !k.is_empty() {
+              hashmap.insert(k.into(), v.trim().into());
+            }
+          }
+        }
+
+        ComponentOptions::from(hashmap)
+      }),
+      section,
+    }));
   }
   None
 }
@@ -119,11 +127,11 @@ pub(crate) fn parse_panel_configs(
         .unwrap_or_default(),
       components: None,
       monitor: prop_str(node, "monitor").map(str::to_owned),
-      height: prop_i64(node, "height").map(|height| height as u32),
+      height: prop_i64(node, "height").map(|height| height.max(1) as u32),
       transparent: prop_bool(node, "transparent").unwrap_or(false),
       overlay: prop_bool(node, "overlay").unwrap_or(false),
       autohide: prop_bool(node, "autohide").unwrap_or(false),
-      autohide_trigger: prop_i64(node, "autohide-trigger").map(|trigger| trigger as u32),
+      autohide_trigger: prop_i64(node, "autohide-trigger").map(|trigger| trigger.max(0) as u32),
     };
 
     if let Some(components_node) = child(node, "components") {
