@@ -16,12 +16,13 @@ use iced_anim::{
   Motion,
   transition::{Curve, bezier::Bezier},
 };
+use iced_exwlshell::reexport::IcedId;
 use icss::theme::{css::ast::PseudoClass, resolve::computed::ComputedStyle};
 use slowshell_config::style::container_style;
 use slowshell_core::{
   listeners::ListenerAction,
   message::{ItemEffect, ItemMessage},
-  types::{PayloadBox, Ustr},
+  types::{PayloadBox, PayloadBuilderRegistry, Ustr, split_args},
 };
 use slowshell_plugin_abi::{
   Align as AbiAlign, Animation, AnimationCurve, AnimationEdge, AnimationKind, AnimationMode,
@@ -36,7 +37,7 @@ use crate::{events::WidgetEvent, state::current_config};
 
 #[derive(Clone)]
 pub(crate) struct RenderCtx {
-  pub id: Option<Ustr>,
+  pub id: Option<IcedId>,
   pub widget_event: Option<Ustr>,
 }
 
@@ -288,7 +289,8 @@ fn render_animated(
     match child {
       Node::Progress { value, .. } => {
         let target = *value;
-        let base = child.clone();
+        let mut base = child.clone();
+        inline_pooled_canvases(&mut base);
         let ctx = ctx.clone();
         Animated::new(target, move |value| {
           let mut local = base.clone();
@@ -307,7 +309,8 @@ fn render_animated(
           ROption::RSome(color) => to_color(*color),
           ROption::RNone => Color::WHITE,
         };
-        let base = child.clone();
+        let mut base = child.clone();
+        inline_pooled_canvases(&mut base);
         let ctx = ctx.clone();
         Animated::new(target, move |color| {
           let mut local = base.clone();
@@ -325,7 +328,8 @@ fn render_animated(
           ROption::RSome(color) => to_color(*color),
           ROption::RNone => Color::WHITE,
         };
-        let base = child.clone();
+        let mut base = child.clone();
+        inline_pooled_canvases(&mut base);
         let ctx = ctx.clone();
         Animated::new(target, move |color| {
           let mut local = base.clone();
@@ -490,16 +494,32 @@ fn render_clickable(
     ROption::RNone => None,
   };
 
-  let effect_target = ctx.id.as_ref().map(|_| iced::window::Id::unique());
+  let effect_target = ctx.id;
   let effect = effect.filter(|_| effect_target.is_some());
+  let builders = crate::state::current_store()
+    .and_then(|store| store.borrow::<Arc<PayloadBuilderRegistry>>().cloned());
 
   let element: iced::Element<'static, ItemMessage> = if effect.is_none() && command.is_empty() {
     wrapped.into()
   } else {
     clickable(wrapped.into(), move |_, _, _| {
-      let action = (!command.is_empty()).then(|| ListenerAction::Payload {
-        name: Ustr::from(command.as_str()),
-        payload: None,
+      let action = (!command.is_empty()).then(|| {
+        if let Some(tokens) = split_args(&command)
+          && let Some((name, args)) = tokens.split_first()
+        {
+          let payload = builders
+            .as_deref()
+            .and_then(|registry| registry.build(name, args));
+          ListenerAction::Payload {
+            name: name.clone(),
+            payload,
+          }
+        } else {
+          ListenerAction::Payload {
+            name: Ustr::from(command.as_str()),
+            payload: None,
+          }
+        }
       });
 
       if let (Some(effect), Some(target)) = (effect, effect_target) {
@@ -800,7 +820,12 @@ fn canvas_element(
     return iced::widget::space().into();
   }
 
-  let expected = pixel_width as usize * pixel_height as usize * 4;
+  let Some(expected) = (pixel_width as usize)
+    .checked_mul(pixel_height as usize)
+    .and_then(|n| n.checked_mul(4))
+  else {
+    return iced::widget::space().into();
+  };
 
   if cache_key != 0
     && let Some(handle) = image_cache_get(cache_key)
@@ -885,7 +910,12 @@ fn image_element(
         return iced::widget::space().into();
       }
 
-      let expected = *image_width as usize * *image_height as usize * 4;
+      let Some(expected) = (*image_width as usize)
+        .checked_mul(*image_height as usize)
+        .and_then(|n| n.checked_mul(4))
+      else {
+        return iced::widget::space().into();
+      };
       if pixels.len() < expected {
         eprintln!(
           "[plugin] raw RGBA image is {} bytes, expected {expected}",
@@ -1041,41 +1071,36 @@ fn size(length: AbiLength) -> Length {
 static CUSTOM_CURVE_SLOTS: std::sync::RwLock<Vec<extern "C" fn(f32) -> f32>> =
   std::sync::RwLock::new(Vec::new());
 
-fn trampoline_0(p: f32) -> f32 {
-  call_slot(0, p)
-}
-fn trampoline_1(p: f32) -> f32 {
-  call_slot(1, p)
-}
-fn trampoline_2(p: f32) -> f32 {
-  call_slot(2, p)
-}
-fn trampoline_3(p: f32) -> f32 {
-  call_slot(3, p)
-}
-fn trampoline_4(p: f32) -> f32 {
-  call_slot(4, p)
-}
-fn trampoline_5(p: f32) -> f32 {
-  call_slot(5, p)
-}
-fn trampoline_6(p: f32) -> f32 {
-  call_slot(6, p)
-}
-fn trampoline_7(p: f32) -> f32 {
-  call_slot(7, p)
+macro_rules! define_trampolines {
+  ($($idx:tt => $name:ident),* $(,)?) => {
+    $(
+      fn $name(p: f32) -> f32 {
+        call_slot($idx, p)
+      }
+    )*
+
+    const TRAMPOLINES: [fn(f32) -> f32; 64] = [$($name),*];
+  };
 }
 
-const TRAMPOLINES: [fn(f32) -> f32; 8] = [
-  trampoline_0,
-  trampoline_1,
-  trampoline_2,
-  trampoline_3,
-  trampoline_4,
-  trampoline_5,
-  trampoline_6,
-  trampoline_7,
-];
+define_trampolines!(
+  0 => trampoline_0, 1 => trampoline_1, 2 => trampoline_2, 3 => trampoline_3,
+  4 => trampoline_4, 5 => trampoline_5, 6 => trampoline_6, 7 => trampoline_7,
+  8 => trampoline_8, 9 => trampoline_9, 10 => trampoline_10, 11 => trampoline_11,
+  12 => trampoline_12, 13 => trampoline_13, 14 => trampoline_14, 15 => trampoline_15,
+  16 => trampoline_16, 17 => trampoline_17, 18 => trampoline_18, 19 => trampoline_19,
+  20 => trampoline_20, 21 => trampoline_21, 22 => trampoline_22, 23 => trampoline_23,
+  24 => trampoline_24, 25 => trampoline_25, 26 => trampoline_26, 27 => trampoline_27,
+  28 => trampoline_28, 29 => trampoline_29, 30 => trampoline_30, 31 => trampoline_31,
+  32 => trampoline_32, 33 => trampoline_33, 34 => trampoline_34, 35 => trampoline_35,
+  36 => trampoline_36, 37 => trampoline_37, 38 => trampoline_38, 39 => trampoline_39,
+  40 => trampoline_40, 41 => trampoline_41, 42 => trampoline_42, 43 => trampoline_43,
+  44 => trampoline_44, 45 => trampoline_45, 46 => trampoline_46, 47 => trampoline_47,
+  48 => trampoline_48, 49 => trampoline_49, 50 => trampoline_50, 51 => trampoline_51,
+  52 => trampoline_52, 53 => trampoline_53, 54 => trampoline_54, 55 => trampoline_55,
+  56 => trampoline_56, 57 => trampoline_57, 58 => trampoline_58, 59 => trampoline_59,
+  60 => trampoline_60, 61 => trampoline_61, 62 => trampoline_62, 63 => trampoline_63,
+);
 
 fn call_slot(idx: usize, p: f32) -> f32 {
   if let Ok(slots) = CUSTOM_CURVE_SLOTS.read() {
@@ -1090,12 +1115,19 @@ fn get_custom_curve(f: extern "C" fn(f32) -> f32) -> Curve {
   if let Ok(mut slots) = CUSTOM_CURVE_SLOTS.write() {
     for (i, &existing) in slots.iter().enumerate() {
       if std::ptr::fn_addr_eq(existing, f) {
-        return Curve::Custom(TRAMPOLINES[i % TRAMPOLINES.len()]);
+        return Curve::Custom(TRAMPOLINES[i]);
       }
     }
     let idx = slots.len();
+    if idx >= TRAMPOLINES.len() {
+      crate::state::plugin_log(format_args!(
+        "[plugin] custom animation curve slot limit ({}) exceeded; falling back to linear",
+        TRAMPOLINES.len()
+      ));
+      return Curve::Linear;
+    }
     slots.push(f);
-    Curve::Custom(TRAMPOLINES[idx % TRAMPOLINES.len()])
+    Curve::Custom(TRAMPOLINES[idx])
   } else {
     Curve::Linear
   }
@@ -1232,7 +1264,8 @@ fn fade_element(
 ) -> iced::Element<'static, ItemMessage> {
   let target = if fade_in { 1.0 } else { 0.0 };
   let initial = if fade_in { 0.0 } else { 1.0 };
-  let base = child.clone();
+  let mut base = child.clone();
+  inline_pooled_canvases(&mut base);
   let ctx = ctx.clone();
   let mode = animation_mode(animation);
 
@@ -1245,6 +1278,32 @@ fn fade_element(
   .generation(animation_generation(animation))
   .animation(mode)
   .into()
+}
+
+fn inline_pooled_canvases(node: &mut Node) {
+  match node {
+    Node::Canvas {
+      pool_id, pixels, ..
+    } => {
+      if *pool_id != 0 {
+        if let Some(copied) = crate::state::canvas_with(*pool_id, |slice| slice.to_vec()) {
+          *pixels = RVec::from(copied);
+        }
+        *pool_id = 0;
+      }
+    }
+    Node::Row { children, .. } | Node::Column { children, .. } | Node::Stack { children, .. } => {
+      for child in children.iter_mut() {
+        inline_pooled_canvases(child);
+      }
+    }
+    Node::Container { child, .. }
+    | Node::Clickable { child, .. }
+    | Node::Scrollable { child, .. }
+    | Node::EventWrapper { child, .. }
+    | Node::Animated { child, .. } => inline_pooled_canvases(child),
+    _ => {}
+  }
 }
 
 fn apply_alpha(node: &mut Node, alpha: f32) {
@@ -1348,6 +1407,10 @@ fn inline_container_style(style: AbiStyle) -> iced::widget::container::Style {
 mod tests {
   use super::*;
 
+  extern "C" fn test_curve(p: f32) -> f32 {
+    p * p
+  }
+
   #[test]
   fn test_render_unstable_element() {
     let elem: iced::Element<'static, ItemMessage> = iced::widget::text("hello world").into();
@@ -1357,5 +1420,55 @@ mod tests {
       widget_event: None,
     };
     let _element = render_nodes(&node, ctx);
+  }
+
+  #[test]
+  fn inline_pooled_canvases_materializes_nested_pixels_before_pool_reset() {
+    crate::state::reset_canvas_pool();
+    let (ptr, len, pool_id) = crate::state::canvas_alloc(2, 1).unwrap();
+    assert_eq!(len, 8);
+    unsafe {
+      std::slice::from_raw_parts_mut(ptr, len).copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    let mut node = Node::container(Node::Canvas {
+      cache_key: 0,
+      pixel_width: 2,
+      pixel_height: 1,
+      width: AbiLength::Fixed(2.0),
+      height: AbiLength::Fixed(1.0),
+      pixels: RVec::new(),
+      pool_id,
+      classes: RVec::new(),
+    });
+
+    inline_pooled_canvases(&mut node);
+    crate::state::reset_canvas_pool();
+
+    match &node {
+      Node::Container { child, .. } => match &**child {
+        Node::Canvas {
+          pool_id, pixels, ..
+        } => {
+          assert_eq!(*pool_id, 0);
+          assert_eq!(pixels.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+        _ => panic!("expected nested Canvas"),
+      },
+      _ => panic!("expected Container"),
+    }
+  }
+
+  #[test]
+  fn custom_curve_slots_deduplicate_without_wraparound() {
+    assert_eq!(TRAMPOLINES.len(), 64);
+    let Curve::Custom(first) = get_custom_curve(test_curve) else {
+      panic!("expected Curve::Custom");
+    };
+    let Curve::Custom(second) = get_custom_curve(test_curve) else {
+      panic!("expected Curve::Custom");
+    };
+    assert!(std::ptr::fn_addr_eq(first, second));
+    assert_eq!(first(0.5), 0.25);
   }
 }

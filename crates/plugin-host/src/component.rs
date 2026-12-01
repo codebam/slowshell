@@ -26,7 +26,7 @@ pub(crate) struct PluginComponent {
   plugin_id: String,
   inner: ComponentObjectBox,
   event_name: Ustr,
-  timers: Vec<(i32, u32)>,
+  timers: Vec<(i32, u32, bool)>,
   fds: Vec<(i32, u32)>,
   hoverable: bool,
 }
@@ -73,14 +73,18 @@ impl Component for PluginComponent {
   fn watch(&mut self, store: &mut Store, options: Option<&ComponentOptions>) {
     clear_plugin_calls(&mut self.timers, &mut self.fds, store);
 
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _store_scope = store_scope_mut(store);
-    let _options_scope = ScopedOptions::current(options);
-    let ctx = Context::new(host());
+    let calls = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _notifications_scope = notifications_scope(store);
+      let _store_scope = store_scope_mut(store);
+      let _options_scope = ScopedOptions::current(options);
+      let ctx = Context::new(host());
 
-    let (_, calls) = with_plugin_calls(|| {
-      self.inner.watch(&ctx);
-    });
+      with_plugin_calls(|| {
+        self.inner.watch(&ctx);
+      })
+      .1
+    };
     self.apply_calls(store, calls);
 
     for svc in self.foreground_services() {
@@ -92,6 +96,7 @@ impl Component for PluginComponent {
     clear_plugin_calls(&mut self.timers, &mut self.fds, store);
 
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
+    let _notifications_scope = notifications_scope(store);
     let _store_scope = crate::state::store_scope(store);
     let _options_scope = ScopedOptions::current(options);
     let ctx = Context::new(host());
@@ -105,12 +110,6 @@ impl Component for PluginComponent {
     event: &ListenerAction,
     options: Option<&ComponentOptions>,
   ) -> miette::Result<CoreEffect> {
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _config_scope = ScopedConfig::current(config);
-    let _notifications_scope = notifications_scope(store);
-    let _store_scope = store_scope_mut(store);
-    let _options_scope = ScopedOptions::current(options);
-
     let targeted = match event {
       ListenerAction::Timer { name, .. } | ListenerAction::Signal { name, .. } => {
         &**name == &*self.event_name
@@ -119,57 +118,72 @@ impl Component for PluginComponent {
       _ => false,
     };
 
-    let widget_event = match event {
-      ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
-        crate::events::widget_from_payload(payload)
-      }
-      _ => None,
-    };
+    let (effect, calls) = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _config_scope = ScopedConfig::current(config);
+      let _notifications_scope = notifications_scope(store);
+      let _store_scope = store_scope_mut(store);
+      let _options_scope = ScopedOptions::current(options);
 
-    let ctx = Context::new(host());
-    let mut effect = AbiEffect::None;
-    let (_, calls) = with_plugin_calls(|| {
-      if let Some(widget_event) = widget_event {
-        effect = self.inner.update(&ctx, &AbiEvent::Widget(widget_event));
-      } else if let ListenerAction::Payload { name, payload } = event
-        && &**name == &*self.event_name
-      {
-        effect = self
-          .inner
-          .update(&ctx, &crate::events::payload_event(name, payload));
-      } else if targeted {
-        let (kind, action, fd) = match event {
-          ListenerAction::Signal { fd, .. } => {
-            let action = self
-              .fds
-              .iter()
-              .find(|(registered, _)| registered == fd)
-              .map(|(_, action)| *action)
-              .unwrap_or(0);
-            (1u32, action, *fd)
-          }
-          ListenerAction::Timer { fd, .. } => {
-            let tag = self
-              .timers
-              .iter()
-              .find(|(registered, _)| registered == fd)
-              .map(|(_, tag)| *tag)
-              .unwrap_or(0);
-            (0u32, tag, *fd)
-          }
-          _ => (0u32, 0, -1),
-        };
+      let widget_event = match event {
+        ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
+          crate::events::widget_from_payload(payload)
+        }
+        _ => None,
+      };
 
-        let abi_event = if kind == 0 {
-          AbiEvent::Tick { tag: action, fd }
+      let ctx = Context::new(host());
+      let mut effect = AbiEffect::None;
+      let (_, calls) = with_plugin_calls(|| {
+        if let Some(widget_event) = widget_event {
+          effect = self.inner.update(&ctx, &AbiEvent::Widget(widget_event));
+        } else if let ListenerAction::Payload { name, payload } = event
+          && &**name == &*self.event_name
+        {
+          effect = self
+            .inner
+            .update(&ctx, &crate::events::payload_event(name, payload));
+        } else if targeted {
+          let (kind, action, fd) = match event {
+            ListenerAction::Signal { fd, .. } => {
+              let action = self
+                .fds
+                .iter()
+                .find(|(registered, _)| registered == fd)
+                .map(|(_, action)| *action)
+                .unwrap_or(0);
+              (1u32, action, *fd)
+            }
+            ListenerAction::Timer { fd, .. } => {
+              let tag = self
+                .timers
+                .iter()
+                .position(|(registered, _, _)| registered == fd)
+                .map(|idx| {
+                  let (_, tag, repeating) = self.timers[idx];
+                  if !repeating {
+                    self.timers.remove(idx);
+                  }
+                  tag
+                })
+                .unwrap_or(0);
+              (0u32, tag, *fd)
+            }
+            _ => (0u32, 0, -1),
+          };
+
+          let abi_event = if kind == 0 {
+            AbiEvent::Tick { tag: action, fd }
+          } else {
+            AbiEvent::Fd { action, fd }
+          };
+          effect = self.inner.update(&ctx, &abi_event);
         } else {
-          AbiEvent::Fd { action, fd }
-        };
-        effect = self.inner.update(&ctx, &abi_event);
-      } else {
-        effect = self.inner.update(&ctx, &event_from_action(event));
-      }
-    });
+          effect = self.inner.update(&ctx, &event_from_action(event));
+        }
+      });
+      (effect, calls)
+    };
 
     let redraw = self.apply_calls(store, calls);
     if effect == AbiEffect::Subscribe {

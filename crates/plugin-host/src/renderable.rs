@@ -35,7 +35,7 @@ pub(crate) struct PluginRenderable {
   inner: RefCell<RenderableObjectBox>,
   event_name: Ustr,
   options: Mutex<Option<Arc<ComponentOptions>>>,
-  timers: Mutex<Vec<(i32, u32)>>,
+  timers: Mutex<Vec<(i32, u32, bool)>>,
   fds: Mutex<Vec<(i32, u32)>>,
 }
 
@@ -84,13 +84,6 @@ impl Renderable for PluginRenderable {
     store: &mut Store,
     event: &ListenerAction,
   ) -> Option<ItemEffect> {
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _config_scope = ScopedConfig::current(config);
-    let _notifications_scope = notifications_scope(store);
-    let _store_scope = store_scope_mut(store);
-    let options = self.take_options();
-    let _options_scope = ScopedOptions::current(options.as_deref());
-
     let targeted = match event {
       ListenerAction::Timer { name, .. } | ListenerAction::Signal { name, .. } => {
         &**name == &*self.event_name
@@ -99,76 +92,95 @@ impl Renderable for PluginRenderable {
       _ => false,
     };
 
-    let widget_event = match event {
-      ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
-        crate::events::widget_from_payload(payload)
-      }
-      _ => None,
+    let (effect, calls) = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _config_scope = ScopedConfig::current(config);
+      let _notifications_scope = notifications_scope(store);
+      let _store_scope = store_scope_mut(store);
+      let options = self.take_options();
+      let _options_scope = ScopedOptions::current(options.as_deref());
+
+      let widget_event = match event {
+        ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
+          crate::events::widget_from_payload(payload)
+        }
+        _ => None,
+      };
+
+      let ctx = Context::new(host());
+      let mut effect = AbiEffect::None;
+      let (_, calls) = with_plugin_calls(|| {
+        if let Some(widget_event) = widget_event {
+          effect = self
+            .inner
+            .borrow_mut()
+            .on_event(&ctx, &slowshell_plugin_abi::Event::Widget(widget_event));
+        } else if let ListenerAction::Payload { name, payload } = event
+          && &**name == &*self.event_name
+        {
+          effect = self
+            .inner
+            .borrow_mut()
+            .on_event(&ctx, &crate::events::payload_event(name, payload));
+        } else if targeted {
+          let (kind, action, fd) = match event {
+            ListenerAction::Signal { fd, .. } => {
+              let action = self
+                .fds
+                .lock()
+                .map(|fds| {
+                  fds
+                    .iter()
+                    .find(|(registered, _)| registered == fd)
+                    .map(|(_, action)| *action)
+                    .unwrap_or(0)
+                })
+                .unwrap_or(0);
+              (1u32, action, *fd)
+            }
+            ListenerAction::Timer { fd, .. } => {
+              let tag = self
+                .timers
+                .lock()
+                .map(|mut timers| {
+                  timers
+                    .iter()
+                    .position(|(registered, _, _)| registered == fd)
+                    .map(|idx| {
+                      let (_, tag, repeating) = timers[idx];
+                      if !repeating {
+                        timers.remove(idx);
+                      }
+                      tag
+                    })
+                    .unwrap_or(0)
+                })
+                .unwrap_or(0);
+              (0u32, tag, *fd)
+            }
+            _ => (0u32, 0, -1),
+          };
+
+          let abi_event = if kind == 0 {
+            slowshell_plugin_abi::Event::Tick { tag: action, fd }
+          } else {
+            slowshell_plugin_abi::Event::Fd { action, fd }
+          };
+          effect = self.inner.borrow_mut().on_event(&ctx, &abi_event);
+        } else {
+          effect = self
+            .inner
+            .borrow_mut()
+            .on_event(&ctx, &event_from_action(event));
+        }
+      });
+      (effect, calls)
     };
 
-    let ctx = Context::new(host());
-    let mut effect = AbiEffect::None;
-    let (_, calls) = with_plugin_calls(|| {
-      if let Some(widget_event) = widget_event {
-        effect = self
-          .inner
-          .borrow_mut()
-          .on_event(&ctx, &slowshell_plugin_abi::Event::Widget(widget_event));
-      } else if let ListenerAction::Payload { name, payload } = event
-        && &**name == &*self.event_name
-      {
-        effect = self
-          .inner
-          .borrow_mut()
-          .on_event(&ctx, &crate::events::payload_event(name, payload));
-      } else if targeted {
-        let (kind, action, fd) = match event {
-          ListenerAction::Signal { fd, .. } => {
-            let action = self
-              .fds
-              .lock()
-              .map(|fds| {
-                fds
-                  .iter()
-                  .find(|(registered, _)| registered == fd)
-                  .map(|(_, action)| *action)
-                  .unwrap_or(0)
-              })
-              .unwrap_or(0);
-            (1u32, action, *fd)
-          }
-          ListenerAction::Timer { fd, .. } => {
-            let tag = self
-              .timers
-              .lock()
-              .map(|timers| {
-                timers
-                  .iter()
-                  .find(|(registered, _)| registered == fd)
-                  .map(|(_, tag)| *tag)
-                  .unwrap_or(0)
-              })
-              .unwrap_or(0);
-            (0u32, tag, *fd)
-          }
-          _ => (0u32, 0, -1),
-        };
-
-        let abi_event = if kind == 0 {
-          slowshell_plugin_abi::Event::Tick { tag: action, fd }
-        } else {
-          slowshell_plugin_abi::Event::Fd { action, fd }
-        };
-        effect = self.inner.borrow_mut().on_event(&ctx, &abi_event);
-      } else {
-        effect = self
-          .inner
-          .borrow_mut()
-          .on_event(&ctx, &event_from_action(event));
-      }
-    });
-
     let redraw = self.apply_calls(store, calls);
+    if effect == AbiEffect::Subscribe {
+      return Some(ItemEffect::Subscribe(self.events(store)));
+    }
     let mut effect = effect_from_abi(effect);
     if effect == ItemEffect::None && (targeted || redraw) {
       effect = ItemEffect::Redraw;
@@ -191,30 +203,43 @@ impl Renderable for PluginRenderable {
   }
 
   fn initialize(&self, config: &Config, store: &mut Store) -> Box<dyn Any + Send> {
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _config_scope = ScopedConfig::current(config);
-    let _notifications_scope = notifications_scope(store);
-    let _store_scope = store_scope_mut(store);
+    let (_, calls) = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _config_scope = ScopedConfig::current(config);
+      let _notifications_scope = notifications_scope(store);
+      let _store_scope = store_scope_mut(store);
 
-    let ctx = Context::new(host());
-    let (_, calls) = with_plugin_calls(|| {
-      self.inner.borrow_mut().initialize(&ctx);
-    });
+      let ctx = Context::new(host());
+      with_plugin_calls(|| {
+        self.inner.borrow_mut().initialize(&ctx);
+      })
+    };
     self.apply_calls(store, calls);
     Box::new(())
   }
 
   fn update(&mut self, config: &Config, store: &mut Store, _data: &dyn Any) -> Option<ItemEffect> {
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _config_scope = ScopedConfig::current(config);
-    let _notifications_scope = notifications_scope(store);
-    let _store_scope = store_scope_mut(store);
-    let options = self.take_options();
-    let _options_scope = ScopedOptions::current(options.as_deref());
+    let (effect, calls) = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _config_scope = ScopedConfig::current(config);
+      let _notifications_scope = notifications_scope(store);
+      let _store_scope = store_scope_mut(store);
+      let options = self.take_options();
+      let _options_scope = ScopedOptions::current(options.as_deref());
 
-    let ctx = Context::new(host());
-    let effect = self.inner.borrow_mut().update(&ctx);
-    Some(effect_from_abi(effect))
+      let ctx = Context::new(host());
+      with_plugin_calls(|| self.inner.borrow_mut().update(&ctx))
+    };
+
+    let redraw = self.apply_calls(store, calls);
+    if effect == AbiEffect::Subscribe {
+      return Some(ItemEffect::Subscribe(self.events(store)));
+    }
+    let mut effect = effect_from_abi(effect);
+    if effect == ItemEffect::None && redraw {
+      effect = ItemEffect::Redraw;
+    }
+    Some(effect)
   }
 
   fn close(&mut self, store: &mut Store) {
@@ -230,6 +255,9 @@ impl Renderable for PluginRenderable {
     let ctx = Context::new(host());
     let message = message_to_abi(message);
     let effect = self.inner.borrow_mut().handle_message(&ctx, &message);
+    if effect == AbiEffect::None {
+      return None;
+    }
     Some(effect_from_abi(effect))
   }
 
@@ -267,7 +295,7 @@ impl Renderable for PluginRenderable {
     let rendered = render_nodes(
       &node,
       RenderCtx {
-        id: None,
+        id: Some(id),
         widget_event: Some(self.event_name.clone()),
       },
     );
@@ -304,7 +332,7 @@ impl Renderable for PluginRenderable {
 
 pub(crate) fn apply_plugin_calls(
   event_name: &Ustr,
-  timers: &mut Vec<(i32, u32)>,
+  timers: &mut Vec<(i32, u32, bool)>,
   fds: &mut Vec<(i32, u32)>,
   store: &mut Store,
   calls: PluginCalls,
@@ -324,7 +352,7 @@ pub(crate) fn apply_plugin_calls(
     };
 
     if let Ok(fd) = result {
-      timers.push((fd, tag));
+      timers.push((fd, tag, repeating));
     }
   }
 
@@ -344,7 +372,7 @@ pub(crate) fn apply_plugin_calls(
 }
 
 pub(crate) fn clear_plugin_calls(
-  timers: &mut Vec<(i32, u32)>,
+  timers: &mut Vec<(i32, u32, bool)>,
   fds: &mut Vec<(i32, u32)>,
   store: &Store,
 ) {
@@ -352,7 +380,7 @@ pub(crate) fn clear_plugin_calls(
     return;
   };
 
-  for (fd, _) in timers.drain(..) {
+  for (fd, _, _) in timers.drain(..) {
     handle.stop_timer(fd);
   }
   for (fd, _) in fds.drain(..) {

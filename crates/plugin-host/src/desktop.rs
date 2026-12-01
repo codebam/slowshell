@@ -35,7 +35,7 @@ pub(crate) struct PluginDesktopItem {
   plugin_id: String,
   inner: DesktopItemObjectBox,
   event_name: Ustr,
-  timers: Vec<(i32, u32)>,
+  timers: Vec<(i32, u32, bool)>,
   fds: Vec<(i32, u32)>,
 }
 
@@ -140,13 +140,17 @@ impl DesktopItem for PluginDesktopItem {
   fn initialize(&mut self, store: &mut Store) -> miette::Result<()> {
     clear_plugin_calls(&mut self.timers, &mut self.fds, store);
 
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _store_scope = store_scope_mut(store);
+    let calls = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _notifications_scope = notifications_scope(store);
+      let _store_scope = store_scope_mut(store);
 
-    let ctx = Context::new(host());
-    let (_, calls) = with_plugin_calls(|| {
-      self.inner.initialize(&ctx);
-    });
+      let ctx = Context::new(host());
+      with_plugin_calls(|| {
+        self.inner.initialize(&ctx);
+      })
+      .1
+    };
     apply_plugin_calls(
       &self.event_name,
       &mut self.timers,
@@ -163,11 +167,6 @@ impl DesktopItem for PluginDesktopItem {
     store: &mut Store,
     event: &ListenerAction,
   ) -> miette::Result<ItemEffect> {
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _config_scope = ScopedConfig::current(config);
-    let _notifications_scope = notifications_scope(store);
-    let _store_scope = store_scope_mut(store);
-
     let targeted = match event {
       ListenerAction::Timer { name, .. } | ListenerAction::Signal { name, .. } => {
         &**name == &*self.event_name
@@ -176,57 +175,71 @@ impl DesktopItem for PluginDesktopItem {
       _ => false,
     };
 
-    let widget_event = match event {
-      ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
-        crate::events::widget_from_payload(payload)
-      }
-      _ => None,
-    };
+    let (effect, calls) = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _config_scope = ScopedConfig::current(config);
+      let _notifications_scope = notifications_scope(store);
+      let _store_scope = store_scope_mut(store);
 
-    let ctx = Context::new(host());
-    let mut effect = AbiEffect::None;
-    let (_, calls) = with_plugin_calls(|| {
-      if let Some(widget_event) = widget_event {
-        effect = self.inner.update(&ctx, &AbiEvent::Widget(widget_event));
-      } else if let ListenerAction::Payload { name, payload } = event
-        && &**name == &*self.event_name
-      {
-        effect = self
-          .inner
-          .update(&ctx, &crate::events::payload_event(name, payload));
-      } else if targeted {
-        let (kind, action, fd) = match event {
-          ListenerAction::Signal { fd, .. } => {
-            let action = self
-              .fds
-              .iter()
-              .find(|(registered, _)| registered == fd)
-              .map(|(_, action)| *action)
-              .unwrap_or(0);
-            (1u32, action, *fd)
-          }
-          ListenerAction::Timer { fd, .. } => {
-            let tag = self
-              .timers
-              .iter()
-              .find(|(registered, _)| registered == fd)
-              .map(|(_, tag)| *tag)
-              .unwrap_or(0);
-            (0u32, tag, *fd)
-          }
-          _ => (0u32, 0, -1),
-        };
+      let widget_event = match event {
+        ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
+          crate::events::widget_from_payload(payload)
+        }
+        _ => None,
+      };
 
-        let abi_event = if kind == 0 {
-          AbiEvent::Tick { tag: action, fd }
+      let ctx = Context::new(host());
+      let mut effect = AbiEffect::None;
+      let (_, calls) = with_plugin_calls(|| {
+        if let Some(widget_event) = widget_event {
+          effect = self.inner.update(&ctx, &AbiEvent::Widget(widget_event));
+        } else if let ListenerAction::Payload { name, payload } = event
+          && &**name == &*self.event_name
+        {
+          effect = self
+            .inner
+            .update(&ctx, &crate::events::payload_event(name, payload));
+        } else if targeted {
+          let (kind, action, fd) = match event {
+            ListenerAction::Signal { fd, .. } => {
+              let action = self
+                .fds
+                .iter()
+                .find(|(registered, _)| registered == fd)
+                .map(|(_, action)| *action)
+                .unwrap_or(0);
+              (1u32, action, *fd)
+            }
+            ListenerAction::Timer { fd, .. } => {
+              let tag = self
+                .timers
+                .iter()
+                .position(|(registered, _, _)| registered == fd)
+                .map(|idx| {
+                  let (_, tag, repeating) = self.timers[idx];
+                  if !repeating {
+                    self.timers.remove(idx);
+                  }
+                  tag
+                })
+                .unwrap_or(0);
+              (0u32, tag, *fd)
+            }
+            _ => (0u32, 0, -1),
+          };
+
+          let abi_event = if kind == 0 {
+            AbiEvent::Tick { tag: action, fd }
+          } else {
+            AbiEvent::Fd { action, fd }
+          };
+          effect = self.inner.update(&ctx, &abi_event);
         } else {
-          AbiEvent::Fd { action, fd }
-        };
-        effect = self.inner.update(&ctx, &abi_event);
-      } else {
-        effect = self.inner.update(&ctx, &event_from_action(event));
-      }
-    });
+          effect = self.inner.update(&ctx, &event_from_action(event));
+        }
+      });
+      (effect, calls)
+    };
 
     let redraw = apply_plugin_calls(
       &self.event_name,
@@ -246,21 +259,43 @@ impl DesktopItem for PluginDesktopItem {
     Ok(effect)
   }
 
-  fn handle_message(&mut self, store: Option<&mut Store>, message: &ItemMessage) -> ItemEffect {
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _notifications_scope = store.as_deref().map(notifications_scope);
-    let _store_scope = store.as_deref().map(store_scope);
+  fn handle_message(&mut self, mut store: Option<&mut Store>, message: &ItemMessage) -> ItemEffect {
+    let (effect, calls) = {
+      let _plugin_scope = PluginScope::enter(&self.plugin_id);
+      let _notifications_scope = store.as_deref().map(notifications_scope);
+      let _store_scope = store.as_deref_mut().map(store_scope_mut);
 
-    let ctx = Context::new(host());
-    let message = message_to_abi(message);
-    effect_from_abi(self.inner.handle_message(&ctx, &message))
+      let ctx = Context::new(host());
+      let message = message_to_abi(message);
+      with_plugin_calls(|| self.inner.handle_message(&ctx, &message))
+    };
+
+    let redraw = match store {
+      Some(store) => apply_plugin_calls(
+        &self.event_name,
+        &mut self.timers,
+        &mut self.fds,
+        store,
+        calls,
+      ),
+      None => calls.redraw,
+    };
+
+    if effect == AbiEffect::Subscribe {
+      return ItemEffect::Subscribe(self.init_events());
+    }
+    let mut effect = effect_from_abi(effect);
+    if effect == ItemEffect::None && redraw {
+      effect = ItemEffect::Redraw;
+    }
+    effect
   }
 
   fn view<'a>(
     &'a self,
     config: &'a Config,
     store: &'a Store,
-    _id: IcedId,
+    id: IcedId,
     _monitor: &str,
   ) -> Element<'a, ItemMessage> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
@@ -274,7 +309,7 @@ impl DesktopItem for PluginDesktopItem {
     render_nodes(
       &node,
       RenderCtx {
-        id: None,
+        id: Some(id),
         widget_event: Some(self.event_name.clone()),
       },
     )
