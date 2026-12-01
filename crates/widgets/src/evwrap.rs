@@ -4,7 +4,7 @@ use iced::{
   Element, Event, Length,
   advanced::{
     Clipboard, Layout, Shell, layout, mouse, renderer,
-    widget::{Tree, Widget},
+    widget::{Operation, Tree, Widget},
   },
   keyboard,
 };
@@ -30,6 +30,7 @@ pub fn track_modifiers<'a>(content: Element<'a, ItemMessage>) -> Element<'a, Ite
 pub struct EventWrapper<'a, Message> {
   content: Element<'a, Message>,
   on_event: Box<dyn Fn(&Event, Layout<'_>, mouse::Cursor) -> Option<Message> + 'a>,
+  capture: bool,
 }
 
 impl<'a, Message> EventWrapper<'a, Message> {
@@ -40,7 +41,13 @@ impl<'a, Message> EventWrapper<'a, Message> {
     Self {
       content,
       on_event: Box::new(on_event),
+      capture: false,
     }
+  }
+
+  pub fn capture(mut self, capture: bool) -> Self {
+    self.capture = capture;
+    self
   }
 }
 
@@ -90,6 +97,19 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for EventWrapper<
     tree.diff_children(std::slice::from_ref(&self.content))
   }
 
+  fn operate(
+    &mut self,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &iced::Renderer,
+    operation: &mut dyn Operation,
+  ) {
+    self
+      .content
+      .as_widget_mut()
+      .operate(&mut tree.children[0], layout, renderer, operation);
+  }
+
   fn update(
     &mut self,
     tree: &mut Tree,
@@ -101,6 +121,27 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for EventWrapper<
     shell: &mut Shell<'_, Message>,
     viewport: &iced::Rectangle,
   ) {
+    if self.capture {
+      self.content.as_widget_mut().update(
+        &mut tree.children[0],
+        event,
+        layout,
+        cursor,
+        renderer,
+        clipboard,
+        shell,
+        viewport,
+      );
+
+      if !shell.is_event_captured()
+        && let Some(msg) = (self.on_event)(event, layout, cursor)
+      {
+        shell.publish(msg);
+        shell.capture_event();
+      }
+      return;
+    }
+
     if let Some(msg) = (self.on_event)(event, layout, cursor) {
       shell.publish(msg);
     }
@@ -175,5 +216,6 @@ pub fn clickable<'a>(
 
     on_click(event, layout, cursor)
   })
+  .capture(true)
   .into()
 }

@@ -21,6 +21,7 @@ where
   height: Length,
   position: Point,
   from_bottom: bool,
+  from_right: bool,
 }
 
 impl<'a, Message, Theme, Renderer> PopupPin<'a, Message, Theme, Renderer>
@@ -34,6 +35,7 @@ where
       height: Length::Fill,
       position: Point::ORIGIN,
       from_bottom: false,
+      from_right: false,
     }
   }
 
@@ -49,6 +51,11 @@ where
 
   pub fn anchor_bottom(mut self, from_bottom: bool) -> Self {
     self.from_bottom = from_bottom;
+    self
+  }
+
+  pub fn anchor_right(mut self, from_right: bool) -> Self {
+    self.from_right = from_right;
     self
   }
 }
@@ -96,7 +103,11 @@ where
     let max_x = (max.width - child.width).max(0.0);
     let max_y = (max.height - child.height).max(0.0);
 
-    let clamped_x = self.position.x.clamp(0.0, max_x);
+    let clamped_x = if self.from_right {
+      (max.width - self.position.x - child.width).clamp(0.0, max_x)
+    } else {
+      self.position.x.clamp(0.0, max_x)
+    };
     let clamped_y = if self.from_bottom {
       (max.height - self.position.y - child.height).clamp(0.0, max_y)
     } else {
@@ -265,12 +276,13 @@ fn resolve_position(
   y: f32,
   size: (f32, f32),
   insets: Padding,
-) -> (f32, f32, bool) {
+) -> (f32, f32, bool, bool) {
   match panel_edge {
-    Some(PanelEdge::Top { .. }) => (x - size.0, 0.0, false),
-    Some(PanelEdge::Bottom { .. }) => (x - size.0, 0.0, true),
-    Some(PanelEdge::Left { .. }) => (x - insets.left, y - insets.top, false),
-    Some(PanelEdge::Right { .. }) | None => (x - size.0, y - insets.top, false),
+    Some(PanelEdge::Top { .. }) => (x - size.0 - insets.left, 0.0, false, false),
+    Some(PanelEdge::Bottom { .. }) => (x - size.0 - insets.left, 0.0, true, false),
+    Some(PanelEdge::Left { .. }) => (x - insets.left, y - insets.top, false, false),
+    Some(PanelEdge::Right { .. }) => ((x - insets.right).max(0.0), y - insets.top, false, true),
+    None => (x - size.0, y - insets.top, false, false),
   }
 }
 
@@ -349,7 +361,7 @@ impl<'a> SizedPopup<'a> {
   }
 
   pub fn into_element(self) -> Element<'a, ItemMessage> {
-    let (x, y, from_bottom) =
+    let (x, y, from_bottom, from_right) =
       resolve_position(self.panel_edge, self.x, self.y, self.size, self.insets);
 
     let shielded_content = mouse_area(self.content).on_press(ItemMessage::Noop);
@@ -360,6 +372,7 @@ impl<'a> SizedPopup<'a> {
         .x(x.max(0.0))
         .y(y.max(0.0))
         .anchor_bottom(from_bottom)
+        .anchor_right(from_right)
         .into(),
       move |event, _, _| {
         if let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event {
@@ -422,7 +435,7 @@ mod tests {
       right: 0.0,
     };
 
-    let (x, y, from_bottom) = resolve_position(
+    let (x, y, from_bottom, from_right) = resolve_position(
       Some(PanelEdge::Top { height: 32 }),
       100.0,
       32.0,
@@ -431,7 +444,31 @@ mod tests {
     );
 
     assert!(!from_bottom);
+    assert!(!from_right);
     assert_eq!(x + insets.left, 100.0 - 280.0);
+    assert_eq!(y, 0.0);
+  }
+
+  #[test]
+  fn top_panel_accounts_for_left_insets() {
+    let insets = Padding {
+      top: 32.0,
+      bottom: 0.0,
+      left: 64.0,
+      right: 0.0,
+    };
+
+    let (x, y, from_bottom, from_right) = resolve_position(
+      Some(PanelEdge::Top { height: 32 }),
+      400.0,
+      32.0,
+      (280.0, 0.0),
+      insets,
+    );
+
+    assert!(!from_bottom);
+    assert!(!from_right);
+    assert_eq!(x + insets.left, 400.0 - 280.0);
     assert_eq!(y, 0.0);
   }
 
@@ -444,7 +481,7 @@ mod tests {
       right: 0.0,
     };
 
-    let (_, y, from_bottom) = resolve_position(
+    let (_, y, from_bottom, from_right) = resolve_position(
       Some(PanelEdge::Bottom { height: 48 }),
       100.0,
       48.0,
@@ -453,6 +490,7 @@ mod tests {
     );
 
     assert!(from_bottom);
+    assert!(!from_right);
     assert_eq!(y + insets.bottom, 48.0);
   }
 
@@ -465,7 +503,7 @@ mod tests {
       right: 0.0,
     };
 
-    let (x, y, from_bottom) = resolve_position(
+    let (x, y, from_bottom, from_right) = resolve_position(
       Some(PanelEdge::Left { width: 64 }),
       64.0,
       200.0,
@@ -474,7 +512,31 @@ mod tests {
     );
 
     assert!(!from_bottom);
+    assert!(!from_right);
     assert_eq!(x + insets.left, 64.0);
+    assert_eq!(y + insets.top, 200.0);
+  }
+
+  #[test]
+  fn right_panel_anchors_from_the_right() {
+    let insets = Padding {
+      top: 32.0,
+      bottom: 0.0,
+      left: 0.0,
+      right: 64.0,
+    };
+
+    let (x, y, from_bottom, from_right) = resolve_position(
+      Some(PanelEdge::Right { width: 64 }),
+      64.0,
+      200.0,
+      (280.0, 100.0),
+      insets,
+    );
+
+    assert!(!from_bottom);
+    assert!(from_right);
+    assert_eq!(x + insets.right, 64.0);
     assert_eq!(y + insets.top, 200.0);
   }
 
@@ -487,9 +549,11 @@ mod tests {
       right: 0.0,
     };
 
-    let (x, y, from_bottom) = resolve_position(None, 10.0, 20.0, (0.0, 100.0), insets);
+    let (x, y, from_bottom, from_right) =
+      resolve_position(None, 10.0, 20.0, (0.0, 100.0), insets);
 
     assert!(!from_bottom);
+    assert!(!from_right);
     assert_eq!(x + insets.left, 10.0 + 16.0);
     assert_eq!(y + insets.top, 20.0);
   }

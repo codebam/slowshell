@@ -29,7 +29,9 @@ pub fn icss_mode(easing: icss::widgets::animation::Easing, duration: Duration) -
     icss::widgets::animation::Easing::EaseOut => iced_anim::transition::Curve::EaseOut,
     icss::widgets::animation::Easing::EaseInOut => iced_anim::transition::Curve::EaseInOut,
   };
-  iced_anim::Easing::new(curve).with_duration(duration).into()
+  iced_anim::Easing::new(curve)
+    .with_duration(duration.max(Duration::from_millis(1)))
+    .into()
 }
 
 pub fn icss_edge_offset(edge: icss::widgets::animation::Edge, distance: f32) -> Vector {
@@ -83,6 +85,7 @@ where
     }
   }
   pub fn initial(mut self, initial: T) -> Self {
+    self.cached = (self.build)(&initial);
     self.initial = Some(initial);
     self
   }
@@ -259,17 +262,28 @@ where
       return;
     };
 
-    let state = tree.state.downcast_mut::<AnimatedWidgetState<T>>();
+    let still_animating = {
+      let state = tree.state.downcast_mut::<AnimatedWidgetState<T>>();
 
-    if state.animation.is_animating() {
-      shell.request_redraw();
+      if state.animation.is_animating() {
+        state.animation.tick(*now);
+        self.cached = (self.build)(state.animation.value());
+        Some(state.animation.is_animating())
+      } else {
+        None
+      }
+    };
+
+    if let Some(animating) = still_animating {
+      tree.diff_children(std::slice::from_ref(&self.cached));
+
+      if animating {
+        shell.request_redraw();
+      }
 
       if self.animates_layout {
         shell.invalidate_layout();
       }
-
-      state.animation.tick(*now);
-      self.cached = (self.build)(state.animation.value());
     }
   }
 
@@ -504,19 +518,19 @@ where
     );
 
     let hovered = cursor.is_over(layout.bounds());
-    let state = tree.state.downcast_mut::<HoverState<T>>();
-
-    let status_changed = state.animated.needs_redraw(hovered);
-
     if self.disabled {
-      state.animated.settle_at(self.target(hovered));
+      let status_changed = {
+        let state = tree.state.downcast_mut::<HoverState<T>>();
+        let changed = state.animated.needs_redraw(hovered);
+        state.animated.settle_at(self.target(hovered));
 
-      {
         let value = state
           .animated
           .current_value(|hovered| self.target(*hovered));
         self.cached = (self.build)(&value);
-      }
+        changed
+      };
+      tree.diff_children(std::slice::from_ref(&self.cached));
 
       if status_changed {
         shell.request_redraw();
@@ -529,22 +543,30 @@ where
       return;
     }
 
-    if let iced::Event::Window(window::Event::RedrawRequested(now)) = event {
-      state.animated.tick(*now);
-
+    let needs_redraw = if let iced::Event::Window(window::Event::RedrawRequested(now)) = event {
       {
+        let state = tree.state.downcast_mut::<HoverState<T>>();
+        state.animated.tick(*now);
         let value = state
           .animated
           .current_value(|hovered| self.target(*hovered));
         self.cached = (self.build)(&value);
       }
+      tree.diff_children(std::slice::from_ref(&self.cached));
+      tree
+        .state
+        .downcast_mut::<HoverState<T>>()
+        .animated
+        .needs_redraw(hovered)
     } else {
+      let state = tree.state.downcast_mut::<HoverState<T>>();
       let _ = state
         .animated
         .current_value(|hovered| self.target(*hovered));
-    }
+      state.animated.needs_redraw(hovered)
+    };
 
-    if state.animated.needs_redraw(hovered) {
+    if needs_redraw {
       shell.request_redraw();
 
       if self.animates_layout {
@@ -600,6 +622,7 @@ where
 
 struct HoverBackgroundState {
   progress: iced_anim::Animated<f32>,
+  mode: Mode,
 }
 
 pub struct HoverBackground<'a> {
@@ -694,6 +717,7 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for HoverBackground<'_> {
   fn state(&self) -> tree::State {
     tree::State::new(HoverBackgroundState {
       progress: iced_anim::Animated::new(0.0, self.mode.clone()),
+      mode: self.mode,
     })
   }
 
@@ -706,6 +730,17 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for HoverBackground<'_> {
   }
 
   fn diff(&self, tree: &mut Tree) {
+    let state = tree.state.downcast_mut::<HoverBackgroundState>();
+    if state.mode != self.mode {
+      let current = *state.progress.value();
+      let target = *state.progress.target();
+      let mut progress = iced_anim::Animated::new(current, self.mode);
+      if current != target {
+        progress.set_target(target);
+      }
+      state.progress = progress;
+      state.mode = self.mode;
+    }
     tree.diff_children(std::slice::from_ref(&self.content));
   }
 
@@ -793,13 +828,14 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for HoverBackground<'_> {
       0.0
     };
     let state = tree.state.downcast_mut::<HoverBackgroundState>();
+    let was_animating = state.progress.is_animating();
 
     if let iced::Event::Window(window::Event::RedrawRequested(now)) = event {
       state.progress.tick(*now);
     }
 
     if self.disabled {
-      if *state.progress.target() != target {
+      if *state.progress.target() != target || was_animating {
         state.progress.settle_at(target);
         shell.request_redraw();
       }
@@ -812,7 +848,9 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for HoverBackground<'_> {
       shell.request_redraw();
     }
 
-    if state.progress.is_animating() {
+    if state.progress.is_animating()
+      || (was_animating && matches!(event, iced::Event::Window(window::Event::RedrawRequested(_))))
+    {
       shell.request_redraw();
     }
   }
@@ -1087,6 +1125,7 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for SlideIn<'_> {
     );
 
     let state = tree.state.downcast_mut::<SlideState>();
+    let was_animating = state.progress.is_animating();
 
     if !self.disabled {
       if let iced::Event::Window(window::Event::RedrawRequested(now)) = event {
@@ -1106,7 +1145,11 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for SlideIn<'_> {
       }
     }
 
-    if !self.disabled && state.progress.is_animating() {
+    if !self.disabled
+      && (state.progress.is_animating()
+        || (was_animating
+          && matches!(event, iced::Event::Window(window::Event::RedrawRequested(_)))))
+    {
       shell.request_redraw();
       shell.invalidate_layout();
     }
@@ -1386,6 +1429,7 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for CustomAnimation<'_> {
     );
 
     let state = tree.state.downcast_mut::<CustomAnimState>();
+    let was_animating = state.progress.is_animating();
 
     if !self.disabled {
       if let iced::Event::Window(window::Event::RedrawRequested(now)) = event {
@@ -1405,7 +1449,11 @@ impl Widget<ItemMessage, iced::Theme, iced::Renderer> for CustomAnimation<'_> {
       }
     }
 
-    if !self.disabled && state.progress.is_animating() {
+    if !self.disabled
+      && (state.progress.is_animating()
+        || (was_animating
+          && matches!(event, iced::Event::Window(window::Event::RedrawRequested(_)))))
+    {
       shell.request_redraw();
       shell.invalidate_layout();
     }
@@ -1578,6 +1626,39 @@ mod tests {
         .progress
         .is_animating(),
       "a new generation must restart the animation"
+    );
+  }
+
+  #[test]
+  fn test_icss_mode_zero_duration_clamped() {
+    let mode = icss_mode(icss::widgets::animation::Easing::Linear, Duration::ZERO);
+    let mut anim = iced_anim::Animated::new(0.0f32, mode);
+    anim.set_target(1.0);
+    let start = std::time::Instant::now();
+    anim.tick(start);
+    anim.tick(start + Duration::from_millis(5));
+    assert!(!anim.is_animating());
+    assert_eq!(*anim.value(), 1.0);
+  }
+
+  #[test]
+  fn test_hover_background_diff_updates_mode() {
+    let first: Element<'_, ItemMessage> =
+      HoverBackground::new(iced::widget::text("hi"), Color::WHITE, 4.0)
+        .animation(Easing::LINEAR.with_duration(Duration::from_millis(100)))
+        .into();
+    let mut tree = Tree::new(&first);
+
+    let updated_mode: Mode = Easing::EASE_OUT.with_duration(Duration::from_millis(250)).into();
+    let second: Element<'_, ItemMessage> =
+      HoverBackground::new(iced::widget::text("hi"), Color::WHITE, 4.0)
+        .animation(updated_mode)
+        .into();
+    tree.diff(&second);
+
+    assert_eq!(
+      tree.state.downcast_ref::<HoverBackgroundState>().mode,
+      updated_mode
     );
   }
 }

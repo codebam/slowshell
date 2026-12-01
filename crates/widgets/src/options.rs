@@ -13,7 +13,7 @@ impl ComponentOptions {
     self
       .inner
       .get(&id.into())
-      .and_then(|v| v.as_float().map(|x| x as f32))
+      .and_then(|v| v.as_float().map(|x| x as f32).or_else(|| v.as_int().map(|x| x as f32)))
   }
 
   pub fn int(&self, id: impl Into<Ustr>) -> Option<i32> {
@@ -36,11 +36,11 @@ impl ComponentOptions {
   }
 
   pub fn strings(&self, id: impl Into<Ustr>) -> Option<Vec<&str>> {
-    self
-      .inner
-      .get(&id.into())
-      .and_then(|v| v.as_array())
-      .map(|array| array.iter().filter_map(|v| v.as_str()).collect())
+    self.inner.get(&id.into()).and_then(|v| {
+      v.as_array()
+        .map(|array| array.iter().filter_map(|v| v.as_str()).collect())
+        .or_else(|| v.as_str().map(|s| vec![s]))
+    })
   }
 
   pub fn is_empty(&self) -> bool {
@@ -51,5 +51,35 @@ impl ComponentOptions {
 impl From<HashMap<Ustr, Value>> for ComponentOptions {
   fn from(value: HashMap<Ustr, Value>) -> Self {
     ComponentOptions { inner: value }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn number_accepts_int_and_float() {
+    let mut map = HashMap::new();
+    map.insert(Ustr::from("int"), Value::Int(42));
+    map.insert(Ustr::from("float"), Value::Float(3.5));
+    let opts = ComponentOptions::from(map);
+
+    assert_eq!(opts.number("int"), Some(42.0));
+    assert_eq!(opts.number("float"), Some(3.5));
+  }
+
+  #[test]
+  fn strings_accepts_array_and_single_str() {
+    let mut map = HashMap::new();
+    map.insert(Ustr::from("single"), Value::Str("cpu".into()));
+    map.insert(
+      Ustr::from("list"),
+      Value::Array(vec![Value::Str("cpu".into()), Value::Str("mem".into())]),
+    );
+    let opts = ComponentOptions::from(map);
+
+    assert_eq!(opts.strings("single"), Some(vec!["cpu"]));
+    assert_eq!(opts.strings("list"), Some(vec!["cpu", "mem"]));
   }
 }

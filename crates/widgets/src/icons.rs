@@ -23,6 +23,11 @@ enum IconAsset {
   Png(image::Handle),
 }
 
+const MAX_ICON_ASSET_CACHE: usize = 1024;
+const MAX_SVG_RASTER_CACHE: usize = 512;
+const MAX_BYTE_CACHE: usize = 256;
+const MAX_PIXMAP_CACHE: usize = 256;
+
 type IconAssetCache = Mutex<HashMap<(Ustr, u16), Option<IconAsset>>>;
 static ICON_ASSET_CACHE: OnceLock<IconAssetCache> = OnceLock::new();
 
@@ -50,21 +55,15 @@ fn theme() -> &'static str {
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
 
-      if let Some(config_home) = config_home {
-        if let Some(theme) = read_icon_theme_ini(&config_home.join("gtk-3.0/settings.ini"))
+      let gtk_theme = config_home.and_then(|config_home| {
+        read_icon_theme_ini(&config_home.join("gtk-3.0/settings.ini"))
           .or_else(|| read_icon_theme_ini(&config_home.join("gtk-4.0/settings.ini")))
-        {
-          Some(theme)
-        } else {
-          None
-        }
-      } else if let Some(home) = std::env::var_os("HOME")
-        && let Some(theme) = read_icon_theme_ini(&PathBuf::from(home).join(".gtkrc-2.0"))
-      {
-        Some(theme)
-      } else {
-        None
-      }
+      });
+
+      gtk_theme.or_else(|| {
+        std::env::var_os("HOME")
+          .and_then(|home| read_icon_theme_ini(&PathBuf::from(home).join(".gtkrc-2.0")))
+      })
     } {
       candidates.push(theme);
     }
@@ -178,6 +177,9 @@ fn get_asset(name: &str, size: u16) -> Option<IconAsset> {
   let asset = resolve_icon(name, size);
 
   if let Ok(mut guard) = cache.lock() {
+    if guard.len() >= MAX_ICON_ASSET_CACHE && !guard.contains_key(&key) {
+      guard.clear();
+    }
     guard.insert(key, asset.clone());
   }
 
@@ -187,6 +189,9 @@ fn get_asset(name: &str, size: u16) -> Option<IconAsset> {
 fn resolve_icon(name: &str, size: u16) -> Option<IconAsset> {
   if name.starts_with('/') {
     let path = Path::new(name);
+    if !path.is_file() {
+      return None;
+    }
     if is_svg(path) {
       return Some(IconAsset::Svg(svg::Handle::from_path(path)));
     }
@@ -196,13 +201,12 @@ fn resolve_icon(name: &str, size: u16) -> Option<IconAsset> {
   if name.starts_with("slowshell-icon") {
     let path = Path::new(name);
     if is_svg(path) {
-      return Some(IconAsset::Svg(
-        builtin_svg(name).unwrap_or_else(|| svg::Handle::from_path(path)),
-      ));
+      if let Some(handle) = builtin_svg(name) {
+        return Some(IconAsset::Svg(handle));
+      }
+    } else if let Some(handle) = builtin_png(name) {
+      return Some(IconAsset::Png(handle));
     }
-    return Some(IconAsset::Png(
-      builtin_png(name).unwrap_or_else(|| image::Handle::from_path(path)),
-    ));
   }
 
   let path = lookup_w_fallback(name, size)?;
@@ -353,26 +357,42 @@ fn rasterized_icon(handle: &svg::Handle, size: u16, color: Option<Color>) -> Opt
   let raster = render_svg(handle, size, color);
 
   if let Ok(mut guard) = cache.lock() {
+    if guard.len() >= MAX_SVG_RASTER_CACHE && !guard.contains_key(&key) {
+      guard.clear();
+    }
     guard.insert(key, raster.clone());
   }
 
   raster
 }
 
-fn render_svg(handle: &svg::Handle, size: u16, color: Option<[u8; 4]>) -> Option<image::Handle> {
-  let pixmap = render_svg_pixmap(handle, size)?;
-
-  let mut rgba = pixmap.take();
-
+fn recolor_or_unpremultiply_rgba(rgba: &mut [u8], color: Option<[u8; 4]>) {
   if let Some(color) = color {
     rgba.chunks_exact_mut(4).for_each(|pixel| {
       if pixel[3] > 0 {
         pixel[0] = color[0];
         pixel[1] = color[1];
         pixel[2] = color[2];
+        pixel[3] = ((pixel[3] as u16 * color[3] as u16 + 127) / 255) as u8;
+      }
+    });
+  } else {
+    rgba.chunks_exact_mut(4).for_each(|pixel| {
+      let a = pixel[3] as u16;
+      if a > 0 && a < 255 {
+        pixel[0] = ((pixel[0] as u16 * 255 + (a / 2)) / a).min(255) as u8;
+        pixel[1] = ((pixel[1] as u16 * 255 + (a / 2)) / a).min(255) as u8;
+        pixel[2] = ((pixel[2] as u16 * 255 + (a / 2)) / a).min(255) as u8;
       }
     });
   }
+}
+
+fn render_svg(handle: &svg::Handle, size: u16, color: Option<[u8; 4]>) -> Option<image::Handle> {
+  let pixmap = render_svg_pixmap(handle, size)?;
+
+  let mut rgba = pixmap.take();
+  recolor_or_unpremultiply_rgba(&mut rgba, color);
 
   Some(image::Handle::from_rgba(size as u32, size as u32, rgba))
 }
@@ -382,8 +402,8 @@ fn render_svg_pixmap(handle: &svg::Handle, size: u16) -> Option<tiny_skia::Pixma
 
   let tree = match handle.data() {
     SvgData::Path(path) => {
-      let contents = std::fs::read_to_string(path).ok()?;
-      usvg::Tree::from_str(&contents, &options).ok()?
+      let bytes = std::fs::read(path).ok()?;
+      usvg::Tree::from_data(&bytes, &options).ok()?
     }
     SvgData::Bytes(bytes) => usvg::Tree::from_data(bytes, &options).ok()?,
   };
@@ -411,40 +431,88 @@ fn render_svg_pixmap(handle: &svg::Handle, size: u16) -> Option<tiny_skia::Pixma
   Some(pixmap)
 }
 
+fn hash_bytes(bytes: &[u8]) -> u64 {
+  use std::hash::{Hash, Hasher};
+  let mut hasher = std::collections::hash_map::DefaultHasher::new();
+  bytes.hash(&mut hasher);
+  hasher.finish()
+}
+
 // stupid shit
 static BYTE_CACHE: std::sync::OnceLock<
-  std::sync::Mutex<HashMap<i32, iced::widget::image::Handle>>,
+  std::sync::Mutex<HashMap<(i32, u64), iced::widget::image::Handle>>,
 > = std::sync::OnceLock::new();
 
 fn get_or_create_byte_icon(id: i32, bytes: &[u8]) -> iced::widget::image::Handle {
+  let hash = hash_bytes(bytes);
+  let key = (id, hash);
   let cache = BYTE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
   if let Ok(mut guard) = cache.lock() {
-    if let Some(handle) = guard.get(&id) {
+    if let Some(handle) = guard.get(&key) {
       return handle.clone();
     }
+    if guard.len() >= MAX_BYTE_CACHE {
+      guard.clear();
+    }
     let handle = iced::widget::image::Handle::from_bytes(bytes.to_vec());
-    guard.insert(id, handle.clone());
+    guard.insert(key, handle.clone());
     handle
   } else {
     iced::widget::image::Handle::from_bytes(bytes.to_vec())
   }
 }
 
-static PIXMAP_CACHE: std::sync::OnceLock<Mutex<HashMap<Ustr, (u32, u32, image::Handle)>>> =
+static PIXMAP_CACHE: std::sync::OnceLock<Mutex<HashMap<Ustr, (u32, u32, u64, image::Handle)>>> =
   std::sync::OnceLock::new();
 
 fn get_or_create_pixmap_handle(address: Ustr, w: u32, h: u32, rgba: &[u8]) -> image::Handle {
+  let hash = hash_bytes(rgba);
   let cache = PIXMAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
   if let Ok(mut guard) = cache.lock() {
-    if let Some((cw, ch, handle)) = guard.get(&address) {
-      if *cw == w && *ch == h {
+    if let Some((cw, ch, chash, handle)) = guard.get(&address) {
+      if *cw == w && *ch == h && *chash == hash {
         return handle.clone();
       }
     }
+    if guard.len() >= MAX_PIXMAP_CACHE && !guard.contains_key(&address) {
+      guard.clear();
+    }
     let handle = image::Handle::from_rgba(w, h, rgba.to_vec());
-    guard.insert(address, (w, h, handle.clone()));
+    guard.insert(address, (w, h, hash, handle.clone()));
     handle
   } else {
     image::Handle::from_rgba(w, h, rgba.to_vec())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn recolor_multiplies_tint_alpha() {
+    let mut rgba = [0, 0, 0, 200, 0, 0, 0, 0];
+    recolor_or_unpremultiply_rgba(&mut rgba, Some([10, 20, 30, 128]));
+
+    assert_eq!(rgba[0..3], [10, 20, 30]);
+    assert_eq!(rgba[3], ((200u16 * 128 + 127) / 255) as u8);
+    assert_eq!(rgba[4..8], [0, 0, 0, 0]);
+  }
+
+  #[test]
+  fn unpremultiply_restores_straight_rgb() {
+    // Straight (200, 100, 50) at alpha 128 -> premultiplied (~100, ~50, ~25, 128)
+    let mut rgba = [100, 50, 25, 128];
+    recolor_or_unpremultiply_rgba(&mut rgba, None);
+
+    assert!(rgba[0].abs_diff(199) <= 2);
+    assert!(rgba[1].abs_diff(100) <= 2);
+    assert!(rgba[2].abs_diff(50) <= 2);
+    assert_eq!(rgba[3], 128);
+  }
+
+  #[test]
+  fn resolve_icon_rejects_missing_absolute_path() {
+    assert!(resolve_icon("/nonexistent/slowshell/icon/does_not_exist.svg", 16).is_none());
   }
 }

@@ -43,6 +43,24 @@ impl Separator {
     self.color = Some(color);
     self
   }
+
+  fn resolved_color(&self) -> Color {
+    let base = self.color.unwrap_or(Color::from_rgba(1.0, 1.0, 1.0, 0.08));
+    Color {
+      a: self.opacity.unwrap_or(base.a),
+      ..base
+    }
+  }
+
+  fn resolved_padding(&self) -> [u16; 2] {
+    if self.circle {
+      self.padding.unwrap_or([0, 0])
+    } else if self.vertical {
+      self.padding.unwrap_or([12, 0])
+    } else {
+      self.padding.unwrap_or([0, 12])
+    }
+  }
 }
 
 impl<Message> From<Separator> for Element<'static, Message>
@@ -51,6 +69,8 @@ where
 {
   fn from(separator: Separator) -> Self {
     let size = separator.size.unwrap_or(1.5);
+    let color = separator.resolved_color();
+    let padding = separator.resolved_padding();
 
     let content = if separator.circle {
       Space::new().width(size).height(size)
@@ -62,29 +82,20 @@ where
 
     let radius = if separator.circle { size / 2.0 } else { 6.0 };
 
-    let mut cont = container(content)
-      .padding(separator.padding.unwrap_or([0, 12]))
-      .style(move |_t: &iced::Theme| container::Style {
-        background: Some(
-          Color {
-            a: separator.opacity.unwrap_or(1.0),
-            ..separator
-              .color
-              .unwrap_or(Color::from_rgba(1.0, 1.0, 1.0, 0.08))
-          }
-          .into(),
-        ),
-        border: iced::Border {
-          radius: radius.into(),
-          ..Default::default()
-        },
-        ..container::Style::default()
-      });
+    let mut cont = container(content).style(move |_t: &iced::Theme| container::Style {
+      background: Some(color.into()),
+      border: iced::Border {
+        radius: radius.into(),
+        ..Default::default()
+      },
+      ..container::Style::default()
+    });
 
     if separator.circle {
       cont = cont.width(size).height(size);
 
-      container(container(cont).width(size).height(size * 1.25))
+      container(cont)
+        .padding(padding)
         .width(if separator.vertical {
           Length::Shrink
         } else {
@@ -99,11 +110,50 @@ where
         .align_y(Alignment::Center)
         .into()
     } else {
-      cont.into()
+      container(cont)
+        .padding(padding)
+        .width(if separator.vertical {
+          Length::Shrink
+        } else {
+          Length::Fill
+        })
+        .height(if separator.vertical {
+          Length::Fill
+        } else {
+          Length::Shrink
+        })
+        .into()
     }
   }
 }
 
 pub fn separator() -> Separator {
   Separator::default()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn default_color_keeps_subtle_alpha_without_opacity_override() {
+    let color = separator().resolved_color();
+    assert!((color.a - 0.08).abs() < f32::EPSILON);
+
+    let custom = separator().color(Color::from_rgba(0.5, 0.2, 0.1, 0.4)).resolved_color();
+    assert!((custom.a - 0.4).abs() < f32::EPSILON);
+
+    let overridden = separator()
+      .color(Color::from_rgba(0.5, 0.2, 0.1, 0.4))
+      .opacity(0.75)
+      .resolved_color();
+    assert!((overridden.a - 0.75).abs() < f32::EPSILON);
+  }
+
+  #[test]
+  fn line_padding_defaults_by_orientation() {
+    assert_eq!(separator().resolved_padding(), [0, 12]);
+    assert_eq!(separator().vertical(true).resolved_padding(), [12, 0]);
+    assert_eq!(separator().circle(true).resolved_padding(), [0, 0]);
+  }
 }

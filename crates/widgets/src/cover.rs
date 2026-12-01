@@ -8,6 +8,8 @@ use std::{
 
 use iced::widget::image;
 
+const MAX_COVERS_CACHE: usize = 128;
+
 struct CachedCover {
   modified: Option<SystemTime>,
   handle: image::Handle,
@@ -16,6 +18,18 @@ struct CachedCover {
 static COVERS: OnceLock<Mutex<HashMap<String, CachedCover>>> = OnceLock::new();
 static DOWNLOADS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+struct InFlightGuard(String);
+
+impl Drop for InFlightGuard {
+  fn drop(&mut self) {
+    if let Some(in_flight) = DOWNLOADS.get()
+      && let Ok(mut guard) = in_flight.lock()
+    {
+      guard.remove(&self.0);
+    }
+  }
+}
+
 pub fn mpris_cover_handle(art_url: &str) -> Option<image::Handle> {
   let url = art_url.trim();
 
@@ -23,12 +37,13 @@ pub fn mpris_cover_handle(art_url: &str) -> Option<image::Handle> {
     return None;
   }
 
-  let path = match resolve_cover(url) {
-    Some(path) => path,
-    None => return None,
-  };
+  let path = resolve_cover(url)?;
 
-  let modified = std::fs::metadata(&path).ok()?.modified().ok();
+  let metadata = std::fs::metadata(&path).ok()?;
+  if metadata.len() == 0 {
+    return None;
+  }
+  let modified = metadata.modified().ok();
   let cache = COVERS.get_or_init(|| Mutex::new(HashMap::new()));
 
   if let Ok(guard) = cache.lock()
@@ -41,6 +56,9 @@ pub fn mpris_cover_handle(art_url: &str) -> Option<image::Handle> {
   let handle = image::Handle::from_path(&path);
 
   if let Ok(mut guard) = cache.lock() {
+    if guard.len() >= MAX_COVERS_CACHE && !guard.contains_key(url) {
+      guard.clear();
+    }
     guard.insert(
       url.to_string(),
       CachedCover {
@@ -55,13 +73,13 @@ pub fn mpris_cover_handle(art_url: &str) -> Option<image::Handle> {
 
 fn resolve_cover(url: &str) -> Option<PathBuf> {
   if let Some(path) = local_path(url) {
-    return path.exists().then_some(path);
+    return path.is_file().then_some(path);
   }
 
   if url.starts_with("http://") || url.starts_with("https://") {
     let path = remote_cache_path(url);
 
-    if path.exists() {
+    if path.is_file() {
       return Some(path);
     }
 
@@ -115,6 +133,8 @@ fn download(url: &str, path: PathBuf) {
   let url = url.to_string();
 
   std::thread::spawn(move || {
+    let _guard = InFlightGuard(url.clone());
+
     if let Some(dir) = path.parent() {
       let _ = std::fs::create_dir_all(dir);
     }

@@ -90,23 +90,41 @@ mod notifications {
         width,
         height,
         pixels,
-      }) => iced::widget::image(iced::widget::image::Handle::from_rgba(
-        *width,
-        *height,
-        pixels.clone(),
-      ))
-      .width(side)
-      .height(side)
-      .into(),
-
-      Some(NotificationImage::Path(path)) => {
-        iced::widget::image(iced::widget::image::Handle::from_path(path))
-          .width(side)
-          .height(side)
-          .into()
+      }) if *width > 0
+        && *height > 0
+        && (*width as usize)
+          .checked_mul(*height as usize)
+          .and_then(|n| n.checked_mul(4))
+          == Some(pixels.len()) =>
+      {
+        iced::widget::image(iced::widget::image::Handle::from_rgba(
+          *width,
+          *height,
+          pixels.clone(),
+        ))
+        .width(side)
+        .height(side)
+        .into()
       }
 
-      None => crate::Icon::any(
+      Some(NotificationImage::Path(path)) if path.is_file() => {
+        if path
+          .extension()
+          .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        {
+          iced::widget::svg(iced::widget::svg::Handle::from_path(path))
+            .width(side)
+            .height(side)
+            .into()
+        } else {
+          iced::widget::image(iced::widget::image::Handle::from_path(path))
+            .width(side)
+            .height(side)
+            .into()
+        }
+      }
+
+      _ => crate::Icon::any(
         app_icon
           .into_iter()
           .chain(std::iter::once("application-x-executable-symbolic")),
@@ -234,6 +252,10 @@ pub fn sl_slider<'a>(
   let shape_size = style.length("slider-size").unwrap_or(7.0);
 
   let slider = slider(range, value, move |v| {
+    if disabled {
+      return ItemMessage::Noop;
+    }
+
     ItemMessage::Action(ListenerAction::Payload {
       name: command.to_ustr(),
       payload: Some(slowshell_core::types::PayloadBox::new(v)),
@@ -265,12 +287,6 @@ pub fn sl_slider<'a>(
   })
   .step(0.01f32)
   .width(Length::Fill);
-
-  let slider: Element<'a, ItemMessage> = if disabled {
-    container(slider).into()
-  } else {
-    slider.into()
-  };
 
   container(slider).padding([0.0, 2.0]).into()
 }
