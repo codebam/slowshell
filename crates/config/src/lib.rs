@@ -543,18 +543,21 @@ impl Config {
     path
       .and_then(|p| p.as_ref().canonicalize().ok())
       .or_else(|| {
-        std::env::var_os("HOME")
-          .map(PathBuf::from)
-          .and_then(|home| {
-            [
-              home.join(".config/slowshell/config.kdl"),
-              home.join(".local/share/slowshell/config.kdl"),
-              PathBuf::from("/usr/share/slowshell/config.kdl"),
-            ]
-            .into_iter()
-            .find(|p| p.exists())
-            .and_then(|p| p.canonicalize().ok())
-          })
+        let mut candidates = Vec::new();
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+          candidates.push(PathBuf::from(xdg).join("slowshell/config.kdl"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+          let home = PathBuf::from(home);
+          candidates.push(home.join(".config/slowshell/config.kdl"));
+          candidates.push(home.join(".local/share/slowshell/config.kdl"));
+        }
+        candidates.push(PathBuf::from("/usr/share/slowshell/config.kdl"));
+
+        candidates
+          .into_iter()
+          .find(|p| p.exists())
+          .and_then(|p| p.canonicalize().ok())
       })
   }
 
@@ -595,38 +598,47 @@ impl Config {
   }
 
   pub fn reload(&mut self) -> miette::Result<()> {
+    self.errors.clear();
+
+    let current_path = self.current_path.clone();
+    let parsed_doc = if let Some(path) = &current_path {
+      if path.exists() {
+        let content = match fs::read_to_string(path) {
+          Ok(content) => content,
+          Err(e) => {
+            let report = miette::miette!("failed to read config file {}: {e}", path.display());
+            self.report_diagnostic(&report);
+            return Err(report);
+          }
+        };
+        let doc: KdlDocument = match content.parse() {
+          Ok(doc) => doc,
+          Err(e) => {
+            let report = miette::Report::new(e)
+              .wrap_err(format!("failed to parse config file {}", path.display()));
+            self.report_diagnostic(&report);
+            return Err(report);
+          }
+        };
+        Some((path.clone(), content, doc))
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+
     self.default_css = crate::style::default_css();
     self.user_css.clear();
     self.palette = Theme::default();
     self.parsed = HashMap::new();
-    self.errors.clear();
+    self.font_name = None;
+    self.font = Font::with_name(DEFAULT_FONT);
+    self.tick_interval = 3;
+    self.wgpu_backend = None;
+    self.icon_theme = None;
 
-    let current_path = self.current_path.clone();
-
-    if let Some(path) = &current_path {
-      if !path.exists() {
-        self.rebuild_engine();
-        return Ok(());
-      }
-
-      let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) => {
-          let report = miette::miette!("failed to read config file {}: {e}", path.display());
-          self.report_diagnostic(&report);
-          return Err(report);
-        }
-      };
-      let doc: KdlDocument = match content.parse() {
-        Ok(doc) => doc,
-        Err(e) => {
-          let report = miette::Report::new(e)
-            .wrap_err(format!("failed to parse config file {}", path.display()));
-          self.report_diagnostic(&report);
-          return Err(report);
-        }
-      };
-
+    if let Some((path, content, doc)) = parsed_doc {
       let nodes = doc.nodes();
 
       let parsers = self.config_parsers.clone();
@@ -676,18 +688,23 @@ impl Config {
         let mut theme = path.join("themes").join(name);
         theme.add_extension("kdl");
 
-        if let Ok(content) = fs::read_to_string(&theme) {
-          let doc: KdlDocument = match content.parse() {
-            Ok(doc) => doc,
-            Err(e) => {
-              let report = miette::Report::new(e)
-                .wrap_err(format!("failed to parse theme file {}", theme.display()));
-              self.report_diagnostic(&report);
-              return;
-            }
-          };
+        match fs::read_to_string(&theme) {
+          Ok(content) => {
+            let doc: KdlDocument = match content.parse() {
+              Ok(doc) => doc,
+              Err(e) => {
+                let report = miette::Report::new(e)
+                  .wrap_err(format!("failed to parse theme file {}", theme.display()));
+                self.report_diagnostic(&report);
+                return;
+              }
+            };
 
-          self.apply_theme(doc.nodes());
+            self.apply_theme(doc.nodes());
+          }
+          Err(e) => {
+            self.report(format!("failed to read theme file {}: {e}", theme.display()));
+          }
         }
       }
     } else {
@@ -751,7 +768,11 @@ impl Config {
 
   fn parse_misc(&mut self, nodes: &[KdlNode]) {
     if let Some(int) = find_node(nodes, "tick-interval").and_then(|node| int_arg(node, 0)) {
-      self.tick_interval = int as u64;
+      if int > 0 {
+        self.tick_interval = int as u64;
+      } else {
+        self.report("tick-interval must be positive");
+      }
     }
     if let Some(backend) = find_node(nodes, "wgpu-backend").and_then(|node| str_arg(node, 0)) {
       self.wgpu_backend = Some(backend.into());

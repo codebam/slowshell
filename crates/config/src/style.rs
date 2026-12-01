@@ -201,6 +201,7 @@ pub fn container_style(
     && text_color.is_none()
     && border_width == 0.0
     && border_radius == 0.0.into()
+    && shadow == iced::Shadow::default()
   {
     return None;
   }
@@ -271,9 +272,13 @@ pub fn parse_image_path(value: &str) -> Option<String> {
   }
 
   let inner = if let Some(open) = value.find('(') {
-    let rest = &value[open + 1..];
-    let end = rest.rfind(')').unwrap_or(rest.len());
-    rest[..end].trim()
+    if value[..open].trim().eq_ignore_ascii_case("url") {
+      let rest = &value[open + 1..];
+      let end = rest.rfind(')').unwrap_or(rest.len());
+      rest[..end].trim()
+    } else {
+      value
+    }
   } else {
     value
   };
@@ -328,6 +333,10 @@ mod tests {
       Some("/a(b).png")
     );
     assert_eq!(
+      parse_image_path("/path/photo (1).png").as_deref(),
+      Some("/path/photo (1).png")
+    );
+    assert_eq!(
       parse_image_path("'~/watch.png'").as_deref(),
       Some("~/watch.png")
     );
@@ -335,6 +344,15 @@ mod tests {
     assert_eq!(parse_image_path("NONE"), None);
     assert_eq!(parse_image_path(""), None);
     assert_eq!(parse_image_path("url()"), None);
+  }
+
+  #[test]
+  fn container_style_preserves_shadow_only_rules() {
+    let theme = icss::Theme::load(".shadowed { box-shadow: 0 2px 6px #000000; }").unwrap();
+    let computed = theme.resolve(&["shadowed"], None);
+    let style = container_style(&computed).expect("shadow-only style");
+    assert_eq!(style.shadow.blur_radius, 6.0);
+    assert_eq!(style.shadow.offset, iced::Vector::new(0.0, 2.0));
   }
 
   #[test]
