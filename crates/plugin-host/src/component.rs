@@ -5,41 +5,33 @@ use slowshell_core::{
   Store,
   listeners::ListenerAction,
   message::{EventFilter, ItemEffect as CoreEffect, ItemMessage},
-  types::Ustr,
 };
-use slowshell_plugin_abi::{
-  ComponentObjectBox, Context, Event as AbiEvent, ItemEffect as AbiEffect,
-};
+use slowshell_plugin_abi::{ComponentObjectBox, Context, ItemEffect as AbiEffect};
 
 use crate::{
-  events::{effect_from_abi, event_from_action, filters_to_core},
+  events::{effect_from_abi, filters_to_core},
   host::host,
   render::{RenderCtx, render_nodes},
-  renderable::{apply_plugin_calls, clear_plugin_calls},
   state::{
-    PluginScope, ScopedConfig, ScopedOptions, next_instance_id, notifications_scope,
-    store_scope_mut, with_plugin_calls,
+    PluginScope, ScopedConfig, ScopedOptions, notifications_scope, store_scope_mut,
+    with_plugin_calls,
   },
+  surface::SurfaceRuntime,
 };
 
 pub(crate) struct PluginComponent {
   plugin_id: String,
   inner: ComponentObjectBox,
-  event_name: Ustr,
-  timers: Vec<(i32, u32, bool)>,
-  fds: Vec<(i32, u32)>,
+  runtime: SurfaceRuntime,
   hoverable: bool,
 }
 
 impl PluginComponent {
   pub(crate) fn new(plugin_id: String, inner: ComponentObjectBox, hoverable: bool) -> Self {
-    let id = next_instance_id();
     Self {
       plugin_id,
       inner,
-      event_name: format!("component/plugin.{id}").into(),
-      timers: Vec::new(),
-      fds: Vec::new(),
+      runtime: SurfaceRuntime::new("component"),
       hoverable,
     }
   }
@@ -47,7 +39,7 @@ impl PluginComponent {
 
 impl Component for PluginComponent {
   fn events(&self) -> Vec<EventFilter> {
-    filters_to_core(&self.inner.events(), &self.event_name)
+    filters_to_core(&self.inner.events(), self.runtime.event_name())
   }
 
   fn foreground_services(&self) -> Vec<String> {
@@ -71,7 +63,7 @@ impl Component for PluginComponent {
   }
 
   fn watch(&mut self, store: &mut Store, options: Option<&ComponentOptions>) {
-    clear_plugin_calls(&mut self.timers, &mut self.fds, store);
+    self.runtime.clear(store);
 
     let calls = {
       let _plugin_scope = PluginScope::enter(&self.plugin_id);
@@ -85,7 +77,7 @@ impl Component for PluginComponent {
       })
       .1
     };
-    self.apply_calls(store, calls);
+    self.runtime.apply_calls(store, calls);
 
     for svc in self.foreground_services() {
       slowshell_services::start_foreground(store, &svc);
@@ -93,7 +85,7 @@ impl Component for PluginComponent {
   }
 
   fn stop(&mut self, store: &Store, options: Option<&ComponentOptions>) {
-    clear_plugin_calls(&mut self.timers, &mut self.fds, store);
+    self.runtime.clear(store);
 
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _notifications_scope = notifications_scope(store);
@@ -110,13 +102,7 @@ impl Component for PluginComponent {
     event: &ListenerAction,
     options: Option<&ComponentOptions>,
   ) -> miette::Result<CoreEffect> {
-    let targeted = match event {
-      ListenerAction::Timer { name, .. } | ListenerAction::Signal { name, .. } => {
-        &**name == &*self.event_name
-      }
-      ListenerAction::Payload { name, .. } => &**name == &*self.event_name,
-      _ => false,
-    };
+    let (abi_event, targeted) = self.runtime.resolve_event(event);
 
     let (effect, calls) = {
       let _plugin_scope = PluginScope::enter(&self.plugin_id);
@@ -125,67 +111,11 @@ impl Component for PluginComponent {
       let _store_scope = store_scope_mut(store);
       let _options_scope = ScopedOptions::current(options);
 
-      let widget_event = match event {
-        ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
-          crate::events::widget_from_payload(payload)
-        }
-        _ => None,
-      };
-
       let ctx = Context::new(host());
-      let mut effect = AbiEffect::None;
-      let (_, calls) = with_plugin_calls(|| {
-        if let Some(widget_event) = widget_event {
-          effect = self.inner.update(&ctx, &AbiEvent::Widget(widget_event));
-        } else if let ListenerAction::Payload { name, payload } = event
-          && &**name == &*self.event_name
-        {
-          effect = self
-            .inner
-            .update(&ctx, &crate::events::payload_event(name, payload));
-        } else if targeted {
-          let (kind, action, fd) = match event {
-            ListenerAction::Signal { fd, .. } => {
-              let action = self
-                .fds
-                .iter()
-                .find(|(registered, _)| registered == fd)
-                .map(|(_, action)| *action)
-                .unwrap_or(0);
-              (1u32, action, *fd)
-            }
-            ListenerAction::Timer { fd, .. } => {
-              let tag = self
-                .timers
-                .iter()
-                .position(|(registered, _, _)| registered == fd)
-                .map(|idx| {
-                  let (_, tag, repeating) = self.timers[idx];
-                  if !repeating {
-                    self.timers.remove(idx);
-                  }
-                  tag
-                })
-                .unwrap_or(0);
-              (0u32, tag, *fd)
-            }
-            _ => (0u32, 0, -1),
-          };
-
-          let abi_event = if kind == 0 {
-            AbiEvent::Tick { tag: action, fd }
-          } else {
-            AbiEvent::Fd { action, fd }
-          };
-          effect = self.inner.update(&ctx, &abi_event);
-        } else {
-          effect = self.inner.update(&ctx, &event_from_action(event));
-        }
-      });
-      (effect, calls)
+      with_plugin_calls(|| self.inner.update(&ctx, &abi_event))
     };
 
-    let redraw = self.apply_calls(store, calls);
+    let redraw = self.runtime.apply_calls(store, calls);
     if effect == AbiEffect::Subscribe {
       return Ok(CoreEffect::Subscribe(self.events()));
     }
@@ -215,21 +145,9 @@ impl Component for PluginComponent {
 
     let render_ctx = RenderCtx {
       id: None,
-      widget_event: Some(self.event_name.clone()),
+      widget_event: Some(self.runtime.event_name().clone()),
     };
     let rendered = render_nodes(&node, render_ctx);
     spaced_component(config, ctx, rendered, self.hoverable)
-  }
-}
-
-impl PluginComponent {
-  fn apply_calls(&mut self, store: &mut Store, calls: crate::state::PluginCalls) -> bool {
-    apply_plugin_calls(
-      &self.event_name,
-      &mut self.timers,
-      &mut self.fds,
-      store,
-      calls,
-    )
   }
 }

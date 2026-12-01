@@ -5,6 +5,7 @@ mod service;
 mod services;
 mod state;
 mod store;
+mod surface;
 
 pub use service::start_with_store as start_service;
 

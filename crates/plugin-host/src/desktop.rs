@@ -14,41 +14,35 @@ use slowshell_desktop::{
 };
 use slowshell_plugin_abi::{
   Anchor as AbiAnchor, BlurOption as AbiBlurOpyion, Context, DeployResult,
-  DeployableDesktopItemObjectBox, DesktopItemObjectBox, DesktopSettings, Event as AbiEvent,
-  ItemEffect as AbiEffect, KeyboardInteractivity as AbiKeyboardInteractivity, Layer as AbiLayer,
-  UpdateWhen as AbiUpdateWhen, Visibility as AbiVisibility,
+  DeployableDesktopItemObjectBox, DesktopItemObjectBox, DesktopSettings, ItemEffect as AbiEffect,
+  KeyboardInteractivity as AbiKeyboardInteractivity, Layer as AbiLayer, UpdateWhen as AbiUpdateWhen,
+  Visibility as AbiVisibility,
 };
 
 use crate::{
   events::{effect_from_abi, event_from_action, filters_to_core, message_to_abi},
   host::host,
   render::{RenderCtx, render_nodes},
-  renderable::{apply_plugin_calls, clear_plugin_calls},
   state::{
-    PluginScope, ScopedConfig, next_instance_id, notifications_scope, store_scope,
-    store_scope_mut, with_plugin_calls,
+    PluginScope, ScopedConfig, notifications_scope, store_scope, store_scope_mut, with_plugin_calls,
   },
+  surface::SurfaceRuntime,
 };
 
 pub(crate) struct PluginDesktopItem {
   id: Ustr,
   plugin_id: String,
   inner: DesktopItemObjectBox,
-  event_name: Ustr,
-  timers: Vec<(i32, u32, bool)>,
-  fds: Vec<(i32, u32)>,
+  runtime: SurfaceRuntime,
 }
 
 impl PluginDesktopItem {
   pub(crate) fn new(id: Ustr, plugin_id: String, inner: DesktopItemObjectBox) -> Self {
-    let instance = next_instance_id();
     Self {
       id,
       plugin_id,
       inner,
-      event_name: format!("desktop/plugin.{instance}").into(),
-      timers: Vec::new(),
-      fds: Vec::new(),
+      runtime: SurfaceRuntime::new("desktop"),
     }
   }
 
@@ -134,11 +128,11 @@ impl DesktopItem for PluginDesktopItem {
   }
 
   fn init_events(&self) -> Vec<EventFilter> {
-    filters_to_core(&self.inner.events(), &self.event_name)
+    filters_to_core(&self.inner.events(), self.runtime.event_name())
   }
 
   fn initialize(&mut self, store: &mut Store) -> miette::Result<()> {
-    clear_plugin_calls(&mut self.timers, &mut self.fds, store);
+    self.runtime.clear(store);
 
     let calls = {
       let _plugin_scope = PluginScope::enter(&self.plugin_id);
@@ -151,13 +145,7 @@ impl DesktopItem for PluginDesktopItem {
       })
       .1
     };
-    apply_plugin_calls(
-      &self.event_name,
-      &mut self.timers,
-      &mut self.fds,
-      store,
-      calls,
-    );
+    self.runtime.apply_calls(store, calls);
     Ok(())
   }
 
@@ -167,13 +155,7 @@ impl DesktopItem for PluginDesktopItem {
     store: &mut Store,
     event: &ListenerAction,
   ) -> miette::Result<ItemEffect> {
-    let targeted = match event {
-      ListenerAction::Timer { name, .. } | ListenerAction::Signal { name, .. } => {
-        &**name == &*self.event_name
-      }
-      ListenerAction::Payload { name, .. } => &**name == &*self.event_name,
-      _ => false,
-    };
+    let (abi_event, targeted) = self.runtime.resolve_event(event);
 
     let (effect, calls) = {
       let _plugin_scope = PluginScope::enter(&self.plugin_id);
@@ -181,73 +163,11 @@ impl DesktopItem for PluginDesktopItem {
       let _notifications_scope = notifications_scope(store);
       let _store_scope = store_scope_mut(store);
 
-      let widget_event = match event {
-        ListenerAction::Payload { name, payload } if &**name == &*self.event_name => {
-          crate::events::widget_from_payload(payload)
-        }
-        _ => None,
-      };
-
       let ctx = Context::new(host());
-      let mut effect = AbiEffect::None;
-      let (_, calls) = with_plugin_calls(|| {
-        if let Some(widget_event) = widget_event {
-          effect = self.inner.update(&ctx, &AbiEvent::Widget(widget_event));
-        } else if let ListenerAction::Payload { name, payload } = event
-          && &**name == &*self.event_name
-        {
-          effect = self
-            .inner
-            .update(&ctx, &crate::events::payload_event(name, payload));
-        } else if targeted {
-          let (kind, action, fd) = match event {
-            ListenerAction::Signal { fd, .. } => {
-              let action = self
-                .fds
-                .iter()
-                .find(|(registered, _)| registered == fd)
-                .map(|(_, action)| *action)
-                .unwrap_or(0);
-              (1u32, action, *fd)
-            }
-            ListenerAction::Timer { fd, .. } => {
-              let tag = self
-                .timers
-                .iter()
-                .position(|(registered, _, _)| registered == fd)
-                .map(|idx| {
-                  let (_, tag, repeating) = self.timers[idx];
-                  if !repeating {
-                    self.timers.remove(idx);
-                  }
-                  tag
-                })
-                .unwrap_or(0);
-              (0u32, tag, *fd)
-            }
-            _ => (0u32, 0, -1),
-          };
-
-          let abi_event = if kind == 0 {
-            AbiEvent::Tick { tag: action, fd }
-          } else {
-            AbiEvent::Fd { action, fd }
-          };
-          effect = self.inner.update(&ctx, &abi_event);
-        } else {
-          effect = self.inner.update(&ctx, &event_from_action(event));
-        }
-      });
-      (effect, calls)
+      with_plugin_calls(|| self.inner.update(&ctx, &abi_event))
     };
 
-    let redraw = apply_plugin_calls(
-      &self.event_name,
-      &mut self.timers,
-      &mut self.fds,
-      store,
-      calls,
-    );
+    let redraw = self.runtime.apply_calls(store, calls);
 
     if effect == AbiEffect::Subscribe {
       return Ok(ItemEffect::Subscribe(self.init_events()));
@@ -271,13 +191,7 @@ impl DesktopItem for PluginDesktopItem {
     };
 
     let redraw = match store {
-      Some(store) => apply_plugin_calls(
-        &self.event_name,
-        &mut self.timers,
-        &mut self.fds,
-        store,
-        calls,
-      ),
+      Some(store) => self.runtime.apply_calls(store, calls),
       None => calls.redraw,
     };
 
@@ -310,7 +224,7 @@ impl DesktopItem for PluginDesktopItem {
       &node,
       RenderCtx {
         id: Some(id),
-        widget_event: Some(self.event_name.clone()),
+        widget_event: Some(self.runtime.event_name().clone()),
       },
     )
   }
@@ -320,17 +234,16 @@ pub(crate) struct PluginDeployable {
   id: Ustr,
   plugin_id: String,
   inner: DeployableDesktopItemObjectBox,
-  event_name: Ustr,
+  runtime: SurfaceRuntime,
 }
 
 impl PluginDeployable {
   pub(crate) fn new(id: Ustr, plugin_id: String, inner: DeployableDesktopItemObjectBox) -> Self {
-    let instance = next_instance_id();
     Self {
       id,
       plugin_id,
       inner,
-      event_name: format!("deployer/plugin.{instance}").into(),
+      runtime: SurfaceRuntime::new("deployer"),
     }
   }
 }
@@ -341,7 +254,7 @@ impl DeployableDesktopItem for PluginDeployable {
   }
 
   fn deploys_on(&self) -> Vec<EventFilter> {
-    filters_to_core(&self.inner.events(), &self.event_name)
+    filters_to_core(&self.inner.events(), self.runtime.event_name())
   }
 
   fn deploy(
