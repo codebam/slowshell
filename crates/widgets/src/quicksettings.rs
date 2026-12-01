@@ -72,7 +72,7 @@ pub fn render_tile<'a>(
       );
     }
     TileAction::Expand => {
-      let arrow = if expanded { '\u{f0140}' } else { '\u{f0140}' };
+      let arrow = if expanded { '\u{f0143}' } else { '\u{f0140}' };
       content = content.push(
         config
           .text(arrow, &["menu", "qs", "tile", "status"])

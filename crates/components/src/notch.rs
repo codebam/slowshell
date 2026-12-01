@@ -365,8 +365,7 @@ impl Component for Notch {
         }
         return Ok(ItemEffect::Redraw);
       }
-      ListenerAction::Timer { name, fd } if &**name == NOTCH_PASSIVE_DISMISS => {
-        drain_signal_fd(*fd);
+      ListenerAction::Timer { name, .. } if &**name == NOTCH_PASSIVE_DISMISS => {
         return Ok(self.dismiss_passive());
       }
       ListenerAction::UpdateCompositor(_) => return Ok(ItemEffect::Redraw),
