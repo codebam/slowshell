@@ -1,9 +1,10 @@
 use std::{
   collections::HashMap,
+  os::fd::{AsRawFd, OwnedFd},
   path::PathBuf,
   sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::Instant,
 };
@@ -71,7 +72,7 @@ pub enum NotificationCmd {
   InvokeAction(u32, String),
   InvokeActionWithText(u32, String, String),
   ExpireAfter(u32, u64),
-  ExpirePopup(u32),
+  ExpirePopup(u32, u64),
   CloseNotification(u32),
 }
 
@@ -88,10 +89,25 @@ pub struct NotificationState {
   pub ui: Mutex<Arc<NotificationUi>>,
   pub revision: AtomicU64,
   pub cmd_tx: tokio::sync::mpsc::UnboundedSender<NotificationCmd>,
-  pub notify_fd: AtomicI32,
+  notify_fd: Mutex<Option<OwnedFd>>,
 }
 
 impl NotificationState {
+  pub fn new(cmd_tx: tokio::sync::mpsc::UnboundedSender<NotificationCmd>) -> Self {
+    Self {
+      dnd: AtomicBool::new(false),
+      state: Mutex::new(Arc::new(NotificationStoreInner::default())),
+      ui: Mutex::new(Arc::new(NotificationUi::default())),
+      revision: AtomicU64::new(0),
+      cmd_tx,
+      notify_fd: Mutex::new(None),
+    }
+  }
+
+  pub fn new_notify_fd(&self, fd: Option<OwnedFd>) {
+    *self.notify_fd.lock().unwrap() = fd;
+  }
+
   pub fn push(&self, item: NotificationItem, timeout_ms: u64) {
     let id = item.id;
     let is_dnd = self.dnd.load(Ordering::Relaxed);
@@ -99,9 +115,13 @@ impl NotificationState {
     {
       let mut guard = self.state.lock().unwrap();
       let state = Arc::make_mut(&mut guard);
+      let before = state.history.len();
       state.history.retain(|n| n.id != id);
+      let replaced = state.history.len() != before;
       state.history.insert(0, item.clone());
-      state.unread_count += 1;
+      if !replaced || state.unread_count == 0 {
+        state.unread_count += 1;
+      }
 
       if !is_dnd {
         state.popups.retain(|n| n.id != id);
@@ -121,11 +141,12 @@ impl NotificationState {
   pub fn bump(&self) {
     self.revision.fetch_add(1, Ordering::SeqCst);
 
-    let fd = self.notify_fd.load(Ordering::Relaxed);
-    if fd >= 0 {
+    if let Ok(guard) = self.notify_fd.lock()
+      && let Some(fd) = guard.as_ref()
+    {
       let byte = [1u8];
       unsafe {
-        libc::write(fd, byte.as_ptr() as *const libc::c_void, 1);
+        libc::write(fd.as_raw_fd(), byte.as_ptr() as *const libc::c_void, 1);
       }
     }
   }
