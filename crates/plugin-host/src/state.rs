@@ -70,8 +70,10 @@ pub(crate) fn plugin_configs() -> &'static Mutex<HashMap<String, HashMap<String,
   CONFIGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn plugin_config_parsers() -> &'static Mutex<Vec<(String, String, ConfigParserBox)>> {
-  static PARSERS: OnceLock<Mutex<Vec<(String, String, ConfigParserBox)>>> = OnceLock::new();
+pub(crate) type ConfigParserEntry = (String, String, ConfigParserBox);
+
+pub(crate) fn plugin_config_parsers() -> &'static Mutex<Vec<Arc<ConfigParserEntry>>> {
+  static PARSERS: OnceLock<Mutex<Vec<Arc<ConfigParserEntry>>>> = OnceLock::new();
   PARSERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 

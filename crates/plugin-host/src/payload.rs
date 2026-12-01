@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use abi_stable::std_types::{RStr, RString};
 use iced::Element;
@@ -17,17 +17,17 @@ use slowshell_plugin_abi::{
 
 use crate::{
   host::host,
-  state::{PluginScope, ScopedConfig, notifications_scope, store_scope, with_plugin_calls},
+  state::{PluginScope, ScopedConfig, notifications_scope, store_scope_mut, with_plugin_calls},
 };
 
 pub(crate) struct PayloadEntry {
   pub command: Ustr,
   pub plugin_id: String,
-  pub inner: PayloadObjectBox,
+  pub inner: Mutex<PayloadObjectBox>,
 }
 
-pub(crate) fn payloads() -> &'static Mutex<Vec<PayloadEntry>> {
-  static PAYLOADS: OnceLock<Mutex<Vec<PayloadEntry>>> = OnceLock::new();
+pub(crate) fn payloads() -> &'static Mutex<Vec<Arc<PayloadEntry>>> {
+  static PAYLOADS: OnceLock<Mutex<Vec<Arc<PayloadEntry>>>> = OnceLock::new();
   PAYLOADS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -37,17 +37,17 @@ pub(crate) struct PayloadParserEntry {
   pub parser: PayloadParserBox,
 }
 
-pub(crate) fn parsers() -> &'static Mutex<Vec<PayloadParserEntry>> {
-  static PARSERS: OnceLock<Mutex<Vec<PayloadParserEntry>>> = OnceLock::new();
+pub(crate) fn parsers() -> &'static Mutex<Vec<Arc<PayloadParserEntry>>> {
+  static PARSERS: OnceLock<Mutex<Vec<Arc<PayloadParserEntry>>>> = OnceLock::new();
   PARSERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 pub(crate) fn register_parser(plugin_id: String, commands: Vec<String>, parser: PayloadParserBox) {
-  parsers().lock().unwrap().push(PayloadParserEntry {
+  parsers().lock().unwrap().push(Arc::new(PayloadParserEntry {
     commands,
     plugin_id,
     parser,
-  });
+  }));
 }
 
 fn matches(commands: &[String], command: &str) -> bool {
@@ -67,7 +67,7 @@ pub(crate) fn plugin_payload_build(
       .map(|(key, value)| (RString::from(key), RString::from(value))),
   );
 
-  let entries = std::mem::take(&mut *parsers().lock().unwrap());
+  let entries = parsers().lock().unwrap().clone();
   let mut parsed = None;
   for entry in &entries {
     if matches(&entry.commands, command) {
@@ -82,20 +82,18 @@ pub(crate) fn plugin_payload_build(
     }
   }
 
-  {
-    let mut guard = parsers().lock().unwrap();
-    let mut newly_registered = std::mem::take(&mut *guard);
-    newly_registered.extend(entries);
-    *guard = newly_registered;
-  }
-
   let boxed = parsed.unwrap_or_else(|| PayloadBox::new(abi_args));
   Some(CorePayloadBox::new(boxed))
 }
 
 pub(crate) fn dispatch_payload(name: &Ustr, payload: Option<&CorePayloadBox>) {
-  let mut payloads = payloads().lock().unwrap();
-  let Some(entry) = payloads.iter_mut().find(|entry| &entry.command == name) else {
+  let entry = payloads()
+    .lock()
+    .unwrap()
+    .iter()
+    .find(|entry| &entry.command == name)
+    .cloned();
+  let Some(entry) = entry else {
     return;
   };
 
@@ -114,7 +112,7 @@ pub(crate) fn dispatch_payload(name: &Ustr, payload: Option<&CorePayloadBox>) {
     .unwrap_or_default();
   let payload_ref = abi_payload.map(ROption::RSome).unwrap_or(ROption::RNone);
 
-  entry.inner.invoke(&ctx, &args, payload_ref);
+  entry.inner.lock().unwrap().invoke(&ctx, &args, payload_ref);
 }
 
 pub(crate) struct PluginDispatcher;
@@ -153,7 +151,7 @@ impl DesktopItem for PluginDispatcher {
   ) -> miette::Result<ItemEffect> {
     let _config_scope = ScopedConfig::current(config);
     let _notifications_scope = notifications_scope(store);
-    let _store_scope = store_scope(store);
+    let _store_scope = store_scope_mut(store);
 
     if let ListenerAction::Payload { name, payload } = event {
       let (_, calls) = with_plugin_calls(|| dispatch_payload(name, payload.as_ref()));

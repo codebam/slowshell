@@ -24,7 +24,7 @@ mod component;
 use std::{
   collections::{BTreeSet, HashMap},
   path::{Path, PathBuf},
-  sync::{Mutex, OnceLock},
+  sync::{Arc, Mutex, OnceLock},
 };
 
 use abi_stable::library::{RawLibrary, lib_header_from_raw_library};
@@ -627,11 +627,11 @@ fn drain_pending(registry: &mut GlobalRegistry, plugin_id: &str) {
         payload::payloads()
           .lock()
           .unwrap()
-          .push(payload::PayloadEntry {
+          .push(Arc::new(payload::PayloadEntry {
             command: command.clone().into(),
             plugin_id: plugin_id.to_owned(),
-            inner,
-          });
+            inner: Mutex::new(inner),
+          }));
         contribute(plugin_id, |contributions| {
           contributions.payloads.push(command.clone());
         });
@@ -700,11 +700,10 @@ fn drain_pending(registry: &mut GlobalRegistry, plugin_id: &str) {
         contribute(plugin_id, |contributions| {
           contributions.config_parsers.push(name.clone());
         });
-        crate::state::plugin_config_parsers().lock().unwrap().push((
-          plugin_id.to_owned(),
-          name,
-          parser,
-        ));
+        crate::state::plugin_config_parsers()
+          .lock()
+          .unwrap()
+          .push(Arc::new((plugin_id.to_owned(), name, parser)));
       }
       Pending::Service {
         name,

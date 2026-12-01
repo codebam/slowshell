@@ -50,8 +50,9 @@ pub(crate) fn parse_plugin_configs(
   let has_any = !blocks.is_empty();
   *crate::state::plugin_configs().lock().unwrap() = blocks.clone();
 
-  let parsers = std::mem::take(&mut *crate::state::plugin_config_parsers().lock().unwrap());
-  for (plugin_id, name, parser) in &parsers {
+  let parsers = crate::state::plugin_config_parsers().lock().unwrap().clone();
+  for entry in &parsers {
+    let (plugin_id, name, parser) = &**entry;
     let result = match find_node(nodes, name) {
       Some(node) => parser.parse(ROption::RSome(RStr::from_str(&node.to_string()))),
       None => parser.parse(ROption::RNone),
@@ -64,13 +65,6 @@ pub(crate) fn parse_plugin_configs(
         &format!("rejected config entry `{name}`: {error}"),
       );
     }
-  }
-
-  {
-    let mut guard = crate::state::plugin_config_parsers().lock().unwrap();
-    let mut registered_during_parse = std::mem::take(&mut *guard);
-    registered_during_parse.extend(parsers);
-    *guard = registered_during_parse;
   }
 
   if has_any {

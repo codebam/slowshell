@@ -12,23 +12,21 @@ use slowshell_plugin_abi::{
 
 use crate::{
   host::host,
-  state::{PluginScope, notifications_scope, store_scope},
+  state::{PluginScope, ScopedConfig, notifications_scope, store_scope},
 };
 
 pub(crate) struct PluginQuickSettingsProvider {
   name: String,
   plugin_id: String,
-  inner: QuickSettingsObjectBox,
+  inner: Mutex<QuickSettingsObjectBox>,
 }
-
-unsafe impl Sync for PluginQuickSettingsProvider {}
 
 impl PluginQuickSettingsProvider {
   pub(crate) fn new(name: String, plugin_id: String, inner: QuickSettingsObjectBox) -> Self {
     Self {
       name,
       plugin_id,
-      inner,
+      inner: Mutex::new(inner),
     }
   }
 }
@@ -38,23 +36,34 @@ impl QuickSettingsProvider for PluginQuickSettingsProvider {
     &self.name
   }
 
-  fn tiles(&self, _config: &Config, store: &Store) -> Vec<QuickSettingsTile> {
+  fn tiles(&self, config: &Config, store: &Store) -> Vec<QuickSettingsTile> {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
-    let _notifications_scope = notifications_scope(store);
-    let _store_scope = store_scope(store);
-
-    let ctx = Context::new(host());
-    self.inner.tiles(&ctx).iter().map(tile_from_abi).collect()
-  }
-
-  fn children(&self, _config: &Config, store: &Store, id: &str) -> Vec<QuickSettingsTile> {
-    let _plugin_scope = PluginScope::enter(&self.plugin_id);
+    let _config_scope = ScopedConfig::current(config);
     let _notifications_scope = notifications_scope(store);
     let _store_scope = store_scope(store);
 
     let ctx = Context::new(host());
     self
       .inner
+      .lock()
+      .unwrap()
+      .tiles(&ctx)
+      .iter()
+      .map(tile_from_abi)
+      .collect()
+  }
+
+  fn children(&self, config: &Config, store: &Store, id: &str) -> Vec<QuickSettingsTile> {
+    let _plugin_scope = PluginScope::enter(&self.plugin_id);
+    let _config_scope = ScopedConfig::current(config);
+    let _notifications_scope = notifications_scope(store);
+    let _store_scope = store_scope(store);
+
+    let ctx = Context::new(host());
+    self
+      .inner
+      .lock()
+      .unwrap()
       .children(&ctx, RStr::from_str(id))
       .iter()
       .map(tile_from_abi)

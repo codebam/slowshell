@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+
 use slowshell_compositor::{Compositor, CompositorCommand, CompositorState};
 use slowshell_config::Config;
 use slowshell_core::{
@@ -42,17 +44,15 @@ fn abi_command(cmd: CompositorCommand) -> AbiCompositorCommand {
 
 pub(crate) struct PluginCompositor {
   plugin_id: String,
-  inner: CompositorObjectBox,
+  inner: Mutex<CompositorObjectBox>,
   state: CompositorState,
 }
-
-unsafe impl Sync for PluginCompositor {}
 
 impl PluginCompositor {
   pub(crate) fn new(plugin_id: String, inner: CompositorObjectBox) -> Self {
     Self {
       plugin_id,
-      inner,
+      inner: Mutex::new(inner),
       state: CompositorState::default(),
     }
   }
@@ -69,7 +69,7 @@ impl Compositor for PluginCompositor {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _state_scope = ScopedCompositorState::current(&mut self.state);
     let ctx = Context::new(host());
-    self.inner.send_command(&ctx, &command);
+    self.inner.lock().unwrap().send_command(&ctx, &command);
 
     Ok(Void)
   }
@@ -81,14 +81,14 @@ impl Compositor for PluginCompositor {
     let _state_scope = ScopedCompositorState::current(&mut self.state);
 
     let ctx = Context::new(host());
-    self.inner.initialize(&ctx);
+    self.inner.lock().unwrap().initialize(&ctx);
     Ok(Void)
   }
 
   fn is_active(&self, config: &Config) -> bool {
     let _plugin_scope = PluginScope::enter(&self.plugin_id);
     let _config_scope = ScopedConfig::current(config);
-    self.inner.is_active()
+    self.inner.lock().unwrap().is_active()
   }
 
   fn update_state(&mut self, store: Option<&Store>) -> miette::Result<CompositorEvent> {
@@ -97,7 +97,7 @@ impl Compositor for PluginCompositor {
     let _state_scope = ScopedCompositorState::current(&mut self.state);
 
     let ctx = Context::new(host());
-    self.inner.update_state(&ctx);
+    self.inner.lock().unwrap().update_state(&ctx);
 
     Ok(CompositorEvent::ALL)
   }
