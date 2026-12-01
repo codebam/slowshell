@@ -274,6 +274,25 @@ impl DesktopWidget {
     }
   }
 
+  fn close_inner(&mut self, store: &mut Store) {
+    let Some(current) = self.inner.clone() else {
+      self.inner_data = None;
+      return;
+    };
+
+    if let Some(mut renderable) = store
+      .borrow_mut::<Renderables>()
+      .and_then(|renderables| renderables.remove(&current))
+    {
+      renderable.close(store);
+      if let Some(renderables) = store.borrow_mut::<Renderables>() {
+        renderables.insert(current, renderable);
+      }
+    }
+
+    self.inner_data = None;
+  }
+
   fn event_prefix(&self) -> String {
     format!("widget.{}", self.name.to_lowercase().replace(' ', "-"))
   }
@@ -341,22 +360,27 @@ impl DesktopItem for DesktopWidget {
 
     match event {
       ListenerAction::Named(name) if &**name == format!("{}.destroy", prefix) => {
+        self.close_inner(store);
         Ok(ItemEffect::ReallyDestroy)
       }
       ListenerAction::Named(name) if &**name == format!("{}.hide", prefix) => {
         self.hidden = true;
+        self.close_inner(store);
         Ok(ItemEffect::ReallyHide)
       }
       ListenerAction::Named(name) if &**name == format!("{}.show", prefix) => {
         self.hidden = false;
-        Ok(ItemEffect::Show)
+        self.initialize_inner(config, store);
+        Ok(ItemEffect::ShowAndSubscribe(self.all_events(store)))
       }
       ListenerAction::Named(name) if &**name == format!("{}.toggle", prefix) => {
         if self.hidden {
           self.hidden = false;
-          Ok(ItemEffect::Show)
+          self.initialize_inner(config, store);
+          Ok(ItemEffect::ShowAndSubscribe(self.all_events(store)))
         } else {
           self.hidden = true;
+          self.close_inner(store);
           Ok(ItemEffect::ReallyHide)
         }
       }
@@ -516,8 +540,10 @@ slowshell_registry::register_resources!(
         widgets.insert(
           name.to_string(),
           WidgetConfig {
-            width: slowshell_config::child_i64(node, "width").map(|width| width as u32),
-            height: slowshell_config::child_i64(node, "height").map(|width| width as u32),
+            width: slowshell_config::child_i64(node, "width")
+              .map(|v| v.clamp(1, i64::from(u32::MAX)) as u32),
+            height: slowshell_config::child_i64(node, "height")
+              .map(|v| v.clamp(1, i64::from(u32::MAX)) as u32),
             x: slowshell_config::child_i64(node, "x").map(|x| x as i32),
             y: slowshell_config::child_i64(node, "y").map(|y| y as i32),
             anchor: slowshell_config::child_str(node, "anchor").and_then(WidgetAnchor::from_str),

@@ -19,7 +19,6 @@ use slowshell_widgets::{
 
 use crate::clock;
 
-#[allow(dead_code)]
 pub(super) fn format_local_time(format: &str, fallback: &str) -> String {
   use std::fmt::Write;
 
@@ -34,6 +33,31 @@ pub(super) fn format_local_time(format: &str, fallback: &str) -> String {
     out
   } else {
     now.format("%H:%M").to_string()
+  }
+}
+
+fn replace_widget_timer(
+  slot: &std::sync::Mutex<Option<i32>>,
+  handle: &FdHandle,
+  interval: Duration,
+  name: &str,
+) {
+  let prev = {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    match handle.set_named_interval(interval, name) {
+      Ok(fd) => guard.replace(fd),
+      Err(_) => None,
+    }
+  };
+  if let Some(old_fd) = prev {
+    handle.stop_timer(old_fd);
+  }
+}
+
+fn stop_widget_timer(slot: &std::sync::Mutex<Option<i32>>, store: &Store) {
+  let fd = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+  if let (Some(fd), Some(handle)) = (fd, store.borrow::<FdHandle>()) {
+    handle.stop_timer(fd);
   }
 }
 
@@ -116,6 +140,9 @@ impl Renderable for DesktopIconWidget {
       ListenerAction::Named(name)
         if &**name == slowshell_commons::desktop::DESKTOP_ENTRIES_CHANGED =>
       {
+        if let Ok(mut entries) = self.entries.lock() {
+          entries.clear();
+        }
         Some(ItemEffect::Redraw)
       }
       ListenerAction::Named(name) if &**name == "apps.reload" => {
@@ -205,12 +232,14 @@ impl Renderable for DesktopIconWidget {
 // `label-size`, `color`, `color-2`, `label`
 pub struct ClockWidget {
   hand_cache: clock::HandCache,
+  timer_fd: std::sync::Mutex<Option<i32>>,
 }
 
 impl ClockWidget {
   pub fn new() -> Self {
     Self {
       hand_cache: clock::HandCache::default(),
+      timer_fd: std::sync::Mutex::new(None),
     }
   }
 }
@@ -252,7 +281,12 @@ impl Renderable for ClockWidget {
       });
 
     if let Some(handle) = store.borrow::<FdHandle>() {
-      let _ = handle.set_named_interval(Duration::from_secs(interval), CLOCK_TICK);
+      replace_widget_timer(
+        &self.timer_fd,
+        handle,
+        Duration::from_secs(interval),
+        CLOCK_TICK,
+      );
     }
 
     Box::new(())
@@ -273,6 +307,10 @@ impl Renderable for ClockWidget {
       ListenerAction::Named(name) if &**name == CLOCK_TICK => Some(ItemEffect::Redraw),
       _ => None,
     }
+  }
+
+  fn close(&mut self, store: &mut Store) {
+    stop_widget_timer(&self.timer_fd, store);
   }
 
   fn view_with_options<'a>(
@@ -300,8 +338,7 @@ impl Renderable for ClockWidget {
       .and_then(|name| theme.color(name))
       .unwrap_or(theme.text);
 
-    let now = chrono::Local::now();
-    let value = now.format(format).to_string();
+    let value = format_local_time(format, "%H:%M");
 
     let mut content = column![text(value).size(size).color(color)]
       .spacing(2)
@@ -314,7 +351,7 @@ impl Renderable for ClockWidget {
         .unwrap_or(theme.subtext);
 
       content = content.push(
-        text(now.format(format_2).to_string())
+        text(format_local_time(format_2, ""))
           .size(label_size)
           .color(color_2),
       );
@@ -397,7 +434,11 @@ impl Renderable for NowplayingWidget {
       return placeholder(config, "Audio unavailable");
     };
 
-    let player = shared.player.lock().unwrap().clone();
+    let player = shared
+      .player
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
 
     let Some(player) = player else {
       return placeholder(config, "Nothing playing");
@@ -510,6 +551,7 @@ impl Renderable for NowplayingWidget {
 #[derive(Default)]
 pub struct SysmonWidget {
   acquired: std::sync::atomic::AtomicBool,
+  timer_fd: std::sync::Mutex<Option<i32>>,
 }
 
 const SYSMON_TICK: &str = "widgets/sysmon.tick";
@@ -547,7 +589,12 @@ impl Renderable for SysmonWidget {
     }
 
     if let Some(handle) = store.borrow::<FdHandle>() {
-      let _ = handle.set_named_interval(Duration::from_secs(interval), SYSMON_TICK);
+      replace_widget_timer(
+        &self.timer_fd,
+        handle,
+        Duration::from_secs(interval),
+        SYSMON_TICK,
+      );
     }
 
     Box::new(())
@@ -571,6 +618,7 @@ impl Renderable for SysmonWidget {
   }
 
   fn close(&mut self, store: &mut Store) {
+    stop_widget_timer(&self.timer_fd, store);
     if self
       .acquired
       .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -629,4 +677,15 @@ fn placeholder<'a>(config: &'a Config, message: &str) -> Element<'a, ItemMessage
   .align_x(Alignment::Center)
   .align_y(Alignment::Center)
   .into()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::format_local_time;
+
+  #[test]
+  fn format_local_time_falls_back_on_invalid_format() {
+    assert!(!format_local_time("%Q", "%H:%M").is_empty());
+    assert_eq!(format_local_time("%Q", ""), "");
+  }
 }
