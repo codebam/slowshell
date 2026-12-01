@@ -35,14 +35,10 @@ impl<C> ServiceSlot<C> {
 }
 
 pub(crate) fn watch_notify(store: &Store, event: &str) -> Option<OwnedFd> {
-  use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
-    sys::epoll::EpollFlags,
-  };
+  use nix::{fcntl::OFlag, sys::epoll::EpollFlags, unistd::pipe2};
 
   let handle = store.borrow::<FdHandle>()?;
-  let (read_fd, write_fd) = nix::unistd::pipe().ok()?;
-  fcntl(&read_fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
+  let (read_fd, write_fd) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).ok()?;
 
   let raw = read_fd.as_raw_fd();
   handle.watch_with_flags(

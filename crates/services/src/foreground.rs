@@ -44,7 +44,9 @@ impl ForegroundService for AudioForegroundService {
         }
         true
       }
-      ListenerAction::Payload { name, .. } if &**name == "audio.toggle_mute" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "audio.toggle_mute" =>
+      {
         let shared = crate::audio::ensure(store);
         let _ = shared.cmd_tx.send(AudioCmd::ToggleMute);
         true
@@ -63,17 +65,23 @@ impl ForegroundService for AudioForegroundService {
         }
         true
       }
-      ListenerAction::Payload { name, .. } if &**name == "audio.play_pause" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "audio.play_pause" =>
+      {
         let shared = crate::audio::ensure(store);
         let _ = shared.cmd_tx.send(AudioCmd::PlayPause);
         true
       }
-      ListenerAction::Payload { name, .. } if &**name == "audio.next" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "audio.next" =>
+      {
         let shared = crate::audio::ensure(store);
         let _ = shared.cmd_tx.send(AudioCmd::Next);
         true
       }
-      ListenerAction::Payload { name, .. } if &**name == "audio.previous" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "audio.previous" =>
+      {
         let shared = crate::audio::ensure(store);
         let _ = shared.cmd_tx.send(AudioCmd::Previous);
         true
@@ -139,12 +147,16 @@ pub struct BluetoothForegroundService;
 impl ForegroundService for BluetoothForegroundService {
   fn update(&mut self, store: &mut Store, action: &ListenerAction) -> bool {
     match action {
-      ListenerAction::Payload { name, .. } if &**name == "bluetooth.toggle" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "bluetooth.toggle" =>
+      {
         let shared = crate::bluetooth::ensure(store);
         let _ = shared.cmd_tx.send(BluetoothCmd::TogglePower);
         true
       }
-      ListenerAction::Payload { name, .. } if &**name == "bluetooth.scan" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "bluetooth.scan" =>
+      {
         let shared = crate::bluetooth::ensure(store);
         let discovering = shared.discovering.load(Ordering::Relaxed);
         if discovering {
@@ -244,10 +256,15 @@ impl ForegroundService for NetworkForegroundService {
             ssid: payload.ssid.clone(),
             password: payload.password.clone(),
           });
+          let mut menu = shared.menu.lock().unwrap();
+          menu.selected_ssid = None;
+          menu.password.clear();
         }
         true
       }
-      ListenerAction::Payload { name, .. } if name.as_ref() == "network.disconnect" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if name.as_ref() == "network.disconnect" =>
+      {
         let shared = crate::network::ensure(store);
         let _ = shared.cmd_tx.send(NetCmd::DisconnectWifi);
         let mut menu = shared.menu.lock().unwrap();
@@ -256,7 +273,9 @@ impl ForegroundService for NetworkForegroundService {
         menu.info_ssid = None;
         true
       }
-      ListenerAction::Payload { name, .. } if name.as_ref() == "network.wired" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if name.as_ref() == "network.wired" =>
+      {
         let shared = crate::network::ensure(store);
         let _ = shared.cmd_tx.send(NetCmd::WiredConnect);
         let mut menu = shared.menu.lock().unwrap();
@@ -265,12 +284,16 @@ impl ForegroundService for NetworkForegroundService {
         menu.info_ssid = None;
         true
       }
-      ListenerAction::Payload { name, .. } if name.as_ref() == "network.toggle" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if name.as_ref() == "network.toggle" =>
+      {
         let shared = crate::network::ensure(store);
         let _ = shared.cmd_tx.send(NetCmd::ToggleWifi);
         true
       }
-      ListenerAction::Payload { name, .. } if name.as_ref() == "network.scan" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if name.as_ref() == "network.scan" =>
+      {
         let shared = crate::network::ensure(store);
         let _ = shared.cmd_tx.send(NetCmd::Scan);
         true
@@ -285,16 +308,24 @@ impl ForegroundService for NetworkForegroundService {
         }
         true
       }
-      ListenerAction::Payload { name, .. } if name.as_ref() == "network.info.back" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if name.as_ref() == "network.info.back" =>
+      {
         let shared = crate::network::ensure(store);
         shared.menu.lock().unwrap().info_ssid = None;
         true
       }
-      ListenerAction::Payload { name, .. } if name.as_ref() == "network.edit" => {
-        match std::process::Command::new("nm-connection-editor").spawn() {
-          Ok(_) => {}
-          Err(e) => eprintln!("[network] failed to launch nm-connection-editor: {e}"),
-        }
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if name.as_ref() == "network.edit" =>
+      {
+        crate::shared_runtime().spawn_blocking(|| {
+          match std::process::Command::new("nm-connection-editor").spawn() {
+            Ok(mut child) => {
+              let _ = child.wait();
+            }
+            Err(e) => eprintln!("[network] failed to launch nm-connection-editor: {e}"),
+          }
+        });
         true
       }
       ListenerAction::Payload { name, payload } if name.as_ref() == "network.select" => {
@@ -328,14 +359,31 @@ pub struct NotificationsForegroundService;
 impl ForegroundService for NotificationsForegroundService {
   fn update(&mut self, store: &mut Store, action: &ListenerAction) -> bool {
     match action {
-      ListenerAction::Payload { name, .. } if &**name == "notifications.toggle_dnd" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "notifications.toggle_dnd" =>
+      {
         let shared = crate::notifications::ensure(store);
         let _ = shared.cmd_tx.send(NotificationCmd::ToggleDnd);
         true
       }
-      ListenerAction::Payload { name, .. } if &**name == "notifications.clear_all" => {
+      ListenerAction::Payload { name, .. } | ListenerAction::Named(name)
+        if &**name == "notifications.clear_all" =>
+      {
         let shared = crate::notifications::ensure(store);
         let _ = shared.cmd_tx.send(NotificationCmd::ClearAll);
+        true
+      }
+      ListenerAction::Payload { name, payload } if &**name == "notifications.dismiss_popup" => {
+        let shared = crate::notifications::ensure(store);
+        if let Some(payload) = payload.transform::<NotificationPayload>() {
+          let _ = shared
+            .cmd_tx
+            .send(NotificationCmd::DismissPopup(payload.id));
+          let mut ui = shared.ui.lock().unwrap();
+          std::sync::Arc::make_mut(&mut ui)
+            .replies
+            .remove(&payload.id);
+        }
         true
       }
       ListenerAction::Payload { name, payload } if &**name == "notifications.dismiss" => {

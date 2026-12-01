@@ -9,11 +9,5 @@ pub fn notify_signal(fd: &OwnedFd) {
 
 // drainage
 pub fn drain_signal_fd(fd: i32) {
-  let mut buf = [0u8; 128];
-  loop {
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    if n <= 0 {
-      break;
-    }
-  }
+  slowshell_core::listeners::drain_fd(fd);
 }
