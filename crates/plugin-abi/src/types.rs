@@ -1348,7 +1348,11 @@ impl Node {
   }
 
   fn canvas_inner(cache_key: u64, width: u32, height: u32, draw: impl FnOnce(&mut [u8])) -> Node {
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let byte_len = (width as usize)
+      .checked_mul(height as usize)
+      .and_then(|px| px.checked_mul(4))
+      .expect("canvas pixel buffer size overflow");
+    let mut pixels = vec![0u8; byte_len];
     draw(&mut pixels);
     Node::Canvas {
       cache_key,
@@ -1425,8 +1429,8 @@ impl Node {
       | Node::EventWrapper { classes: c, .. } => *c = owned,
       Node::UnstableElement(unstable) => unstable.classes = owned,
       Node::Animated { child, .. } => {
-        let child = std::mem::replace(child, RBox::new(Node::text(RString::new())));
-        return RBox::into_inner(child).classes(classes);
+        let inner = std::mem::replace(child, RBox::new(Node::text(RString::new())));
+        *child = RBox::new(RBox::into_inner(inner).classes(classes));
       }
     }
     self
@@ -2364,5 +2368,14 @@ mod tests {
     let unstable_elem = UnstableElement::new(|| iced::widget::text("closure").into());
     let from_unstable: Node = unstable_elem.into();
     assert!(matches!(from_unstable, Node::UnstableElement(_)));
+  }
+
+  #[test]
+  fn test_classes_preserves_animated_wrapper() {
+    let node = Node::text("hi").fade_in().classes(&["pill"]);
+    assert!(matches!(node, Node::Animated { .. }));
+    let classes = node.own_classes();
+    assert_eq!(classes.len(), 1);
+    assert_eq!(classes[0].as_str(), "pill");
   }
 }

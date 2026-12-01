@@ -412,10 +412,15 @@ impl<'a> Context<'a> {
     name: &str,
     f: impl FnOnce(&T) -> R,
   ) -> Option<R> {
-    crate::sdk::config_values()
-      .lock()
-      .unwrap()
-      .get(name)
+    let value = {
+      crate::sdk::config_values()
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+    };
+    value
+      .as_deref()
       .and_then(|value| value.downcast_ref::<T>())
       .map(f)
   }
@@ -515,10 +520,15 @@ impl<'a> ServiceContext<'a> {
     name: &str,
     f: impl FnOnce(&T) -> R,
   ) -> Option<R> {
-    crate::sdk::config_values()
-      .lock()
-      .unwrap()
-      .get(name)
+    let value = {
+      crate::sdk::config_values()
+        .lock()
+        .unwrap()
+        .get(name)
+        .cloned()
+    };
+    value
+      .as_deref()
       .and_then(|value| value.downcast_ref::<T>())
       .map(f)
   }
@@ -698,8 +708,13 @@ impl StyleRef<'_> {
   }
 
   pub fn padding(&self, default: impl Into<[f32; 2]>) -> [f32; 2] {
-    if let Some(x) = self.length("padding-x") {
-      let y = self.length("padding-y").unwrap_or(x);
+    let px = self.length("padding-x");
+    let py = self.length("padding-y");
+    if px.is_some() || py.is_some() {
+      let base = self.length("padding");
+      let fallback = default.into();
+      let x = px.or(base).unwrap_or(fallback[1]);
+      let y = py.or(base).unwrap_or(fallback[0]);
       return [y, x];
     }
     if let Some(p) = self.length("padding") {

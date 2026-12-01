@@ -54,7 +54,7 @@ impl ErasedValue {
   }
 
   pub fn take<T: 'static>(mut self) -> Option<T> {
-    if !self.key.matches::<T>() {
+    if !self.key.matches::<T>() || self.ptr.is_null() {
       return None;
     }
     let ptr = self.ptr;
@@ -94,15 +94,15 @@ impl<'a> ErasedRef<'a> {
   }
 
   pub fn cast<T: 'static>(&self) -> Option<&T> {
-    if self.key.matches::<T>() {
+    if self.key.matches::<T>() && !self.ptr.is_null() {
       Some(unsafe { &*(self.ptr as *const T) })
     } else {
       None
     }
   }
 
-  pub fn cast_mut<T: 'static>(&self) -> Option<&mut T> {
-    if self.key.matches::<T>() {
+  pub fn cast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+    if self.key.matches::<T>() && !self.ptr.is_null() {
       Some(unsafe { &mut *(self.ptr as *mut T) })
     } else {
       None
@@ -151,7 +151,7 @@ impl<'a> Store<'a> {
 
   pub fn with<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
     match self.ctx.host().store_get(&self.ctx, TypeKey::of::<T>()) {
-      ROption::RSome(value) => value.cast_mut::<T>().map(f),
+      ROption::RSome(mut value) => value.cast_mut::<T>().map(f),
       ROption::RNone => None,
     }
   }

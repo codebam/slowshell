@@ -1,7 +1,7 @@
 use std::{
   any::Any,
   collections::HashMap,
-  sync::{Mutex, OnceLock},
+  sync::{Arc, Mutex, OnceLock},
 };
 
 use abi_stable::{
@@ -22,7 +22,7 @@ use crate::{
 
 pub use kdl;
 
-type ConfigValue = Box<dyn Any + Send + Sync>;
+type ConfigValue = Arc<dyn Any + Send + Sync>;
 
 pub(crate) fn config_values() -> &'static Mutex<HashMap<String, ConfigValue>> {
   static VALUES: OnceLock<Mutex<HashMap<String, ConfigValue>>> = OnceLock::new();
@@ -33,7 +33,7 @@ pub fn store_config_value<T: Send + Sync + 'static>(key: &str, value: T) {
   config_values()
     .lock()
     .unwrap()
-    .insert(key.to_owned(), Box::new(value));
+    .insert(key.to_owned(), Arc::new(value));
 }
 
 struct ParserFn<F> {
