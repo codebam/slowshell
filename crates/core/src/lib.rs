@@ -166,7 +166,7 @@ impl ErasedEntry {
   }
 
   pub fn take<T: 'static>(mut self) -> Option<T> {
-    if !self.key.matches::<T>() {
+    if self.ptr.is_null() || !self.key.matches::<T>() {
       return None;
     }
     let ptr = self.ptr;
@@ -232,11 +232,14 @@ impl Store {
   }
 
   pub fn insert<T: 'static>(&mut self, val: T) -> bool {
-    let id = StoreId::Erased(StoreKey::of::<T>());
-    if self.contents.contains_key(&id) {
+    if Self::lookup_ids::<T>()
+      .iter()
+      .any(|id| self.contents.contains_key(id))
+    {
       return false;
     }
 
+    let id = StoreId::Erased(StoreKey::of::<T>());
     self
       .contents
       .insert(id, Entry::Erased(ErasedEntry::new(val)));
@@ -362,41 +365,66 @@ macro_rules! impl_handle_tuple {
           }
         }
 
-        $(
-          #[allow(non_snake_case)]
-          let mut $T = {
-            let mut taken = None;
-            for id in Store::lookup_ids::<$T>() {
-              if let Some(entry) = store.contents.remove(&id) {
-                taken = Some((id, entry));
-                break;
+        struct Restore<'a> {
+          store: Option<&'a mut Store>,
+          taken: Vec<(StoreId, Entry)>,
+        }
+
+        impl Drop for Restore<'_> {
+          fn drop(&mut self) {
+            if let Some(store) = self.store.take() {
+              for (id, entry) in self.taken.drain(..) {
+                store.contents.insert(id, entry);
               }
             }
+          }
+        }
 
-            taken.ok_or_else(|| miette::miette!("Missing instance"))?
-          };
-        )+
-
-        let result = {
-          let tuple = (
-            $(
-              {
-                let ptr = $T
-                  .1
-                  .ptr_mut::<$T>()
-                  .ok_or_else(|| miette::miette!("Type mismatch"))?;
-
-                unsafe { &mut *ptr }
-              },
-            )+
-          );
-
-          f(store, tuple)
+        let mut restore = Restore {
+          store: Some(store),
+          taken: Vec::new(),
         };
 
         $(
-          store.contents.insert($T.0, $T.1);
+          #[allow(non_snake_case)]
+          let $T: *mut $T = {
+            let mut found = None;
+            if let Some(store) = restore.store.as_mut() {
+              for id in Store::lookup_ids::<$T>() {
+                if let Some(entry) = store.contents.remove(&id) {
+                  found = Some((id, entry));
+                  break;
+                }
+              }
+            }
+
+            let (id, mut entry) = found.ok_or_else(|| miette::miette!("Missing instance"))?;
+            let ptr = match entry.ptr_mut::<$T>() {
+              Some(ptr) => ptr,
+              None => {
+                if let Some(store) = restore.store.as_mut() {
+                  store.contents.insert(id, entry);
+                }
+                miette::bail!("Type mismatch");
+              }
+            };
+            restore.taken.push((id, entry));
+            ptr
+          };
         )+
+
+        let store = restore.store.take().unwrap();
+        let taken = std::mem::take(&mut restore.taken);
+        drop(restore);
+
+        let result = {
+          let tuple = ($(unsafe { &mut *$T },)+);
+          f(store, tuple)
+        };
+
+        for (id, entry) in taken {
+          store.contents.insert(id, entry);
+        }
 
         result
       }
@@ -409,3 +437,22 @@ impl_handle_tuple!(A, B, C);
 impl_handle_tuple!(A, B, C, D);
 impl_handle_tuple!(A, B, C, D, E);
 impl_handle_tuple!(A, B, C, D, E, F);
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn handle_preserves_existing_entries_when_later_entry_is_missing() {
+    #[derive(Debug, PartialEq)]
+    struct Present(u32);
+    struct Missing;
+
+    let mut store = Store::new();
+    assert!(store.insert(Present(42)));
+
+    let res = store.handle::<(&mut Present, &mut Missing), _>(|_, _| Ok(()));
+    assert!(res.is_err());
+    assert_eq!(store.borrow::<Present>(), Some(&Present(42)));
+  }
+}

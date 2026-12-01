@@ -2,10 +2,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
   env, fs,
   path::{Path, PathBuf},
+  sync::atomic::{AtomicU64, Ordering},
 };
 
 pub fn persistence_location() -> PathBuf {
   env::var_os("XDG_STATE_HOME")
+    .filter(|v| !v.is_empty())
     .map(PathBuf::from)
     .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME not set")).join(".local"))
     .join("slowshell")
@@ -64,8 +66,10 @@ pub fn remove(name: impl AsRef<str>) -> miette::Result<()> {
 }
 
 fn atomic_write(path: &Path, content: &[u8]) -> miette::Result<()> {
+  static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+  let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
   let mut tmp = path.as_os_str().to_owned();
-  tmp.push(format!(".{}.tmp", std::process::id()));
+  tmp.push(format!(".{}.{}.tmp", std::process::id(), seq));
   let tmp = PathBuf::from(tmp);
 
   let result = fs::write(&tmp, content)

@@ -229,11 +229,14 @@ impl Listeners {
 
   pub fn terminate(&mut self, res: i32) {
     self.unwatched_fds.remove(&res);
+    self.paused_fds.remove(&res);
+    self.flags.remove(&res);
+    self.actions.remove(&res);
     if self.watched_fds.remove(&res) {
       self.removed_fds.insert(res);
-      self.flags.remove(&res);
-    };
-    self.actions.remove(&res);
+    } else if !self.removed_fds.contains(&res) {
+      self.fd.remove(&res);
+    }
   }
 
   pub fn remove_full(&mut self, res: i32) {
@@ -310,12 +313,9 @@ impl FdHandle {
   }
 
   pub fn signal_pipe(&self, name: impl Into<Ustr>) -> Option<OwnedFd> {
-    let (read_fd, write_fd) = nix::unistd::pipe().ok()?;
-    nix::fcntl::fcntl(
-      &read_fd,
-      nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
-    )
-    .ok()?;
+    use nix::fcntl::OFlag;
+
+    let (read_fd, write_fd) = nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).ok()?;
 
     let raw = read_fd.as_raw_fd();
     self.watch_with_flags(
@@ -450,5 +450,19 @@ impl FdHandle {
   pub fn stop_timer(&self, fd: i32) {
     let _ = self.tx.send(FdCommand::Terminate(fd));
     self.wake();
+  }
+}
+
+pub fn drain_fd(fd: i32) {
+  let mut buf = [0u8; 128];
+  loop {
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    if n > 0 {
+      continue;
+    }
+    if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+      continue;
+    }
+    break;
   }
 }
