@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use iced::widget::space;
 use iced_exwlshell::reexport::{
-  Anchor, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings,
+  Anchor, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings, OutputOption,
 };
 pub use slowshell_commons::{
   panels::{PanelEdge, PanelPositions},
@@ -138,6 +138,14 @@ impl DesktopItem for Popup {
       _ => Layer::Overlay,
     };
 
+    let output_option = self
+      .current
+      .as_ref()
+      .and_then(|c| c.monitor.as_deref())
+      .filter(|m| !m.is_empty())
+      .map(|m| OutputOption::OutputName(m.to_owned()))
+      .unwrap_or_default();
+
     NewLayerShellSettings {
       layer,
       anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
@@ -147,6 +155,7 @@ impl DesktopItem for Popup {
       keyboard_interactivity: KeyboardInteractivity::OnDemand,
       events_transparent: false,
       namespace: Some(format!("slowshell-popup",)),
+      output_option,
       ..Default::default()
     }
   }
@@ -175,11 +184,8 @@ impl DesktopItem for Popup {
           return Ok(ItemEffect::None);
         };
 
-        let _ = payload.enforce::<PopupSettings>();
-
-        let settings = payload.as_this::<PopupSettings>();
-
-        let Some(settings) = settings else {
+        let Some(settings) = payload.as_this::<PopupSettings>() else {
+          eprintln!("[popup] ignoring invalid payload for popup.toggle");
           return Ok(ItemEffect::None);
         };
 
@@ -199,11 +205,8 @@ impl DesktopItem for Popup {
           return Ok(ItemEffect::None);
         };
 
-        let _ = payload.enforce::<PopupSettings>();
-
-        let settings = payload.as_this::<PopupSettings>();
-
-        let Some(settings) = settings else {
+        let Some(settings) = payload.as_this::<PopupSettings>() else {
+          eprintln!("[popup] ignoring invalid payload for popup.open");
           return Ok(ItemEffect::None);
         };
 
@@ -234,15 +237,18 @@ impl DesktopItem for Popup {
   fn handle_message(&mut self, mut store: Option<&mut Store>, message: &ItemMessage) -> ItemEffect {
     match message {
       ItemMessage::Effect(_, effect) => match effect {
-        ItemEffect::Hide | ItemEffect::Destroy => {
+        ItemEffect::Hide
+        | ItemEffect::ReallyHide
+        | ItemEffect::Destroy
+        | ItemEffect::ReallyDestroy => {
           if let Some(store) = store {
             self.close_current(store);
           } else {
             self.current = None;
           }
-          ItemEffect::Hide
+          effect.clone()
         }
-        ItemEffect::Custom([tag, ..]) if *tag == 40 || *tag == 42 => {
+        ItemEffect::Custom(_) => {
           let effect = match (&self.current, store.as_deref_mut()) {
             (Some(current), Some(store)) => store
               .borrow_mut::<Renderables>()
@@ -258,6 +264,20 @@ impl DesktopItem for Popup {
         }
         other => other.clone(),
       },
+      ItemMessage::Payload(_, _) => {
+        let effect = match (&self.current, store.as_deref_mut()) {
+          (Some(current), Some(store)) => store
+            .borrow_mut::<Renderables>()
+            .and_then(|x| x.get_mut(&current.content))
+            .and_then(|r| r.handle_message(message)),
+          _ => None,
+        };
+
+        match (effect, store) {
+          (Some(effect), Some(store)) => self.finish_renderable_effect(store, effect),
+          _ => ItemEffect::None,
+        }
+      }
       _ => ItemEffect::None,
     }
   }
@@ -313,16 +333,28 @@ fn settings_from_payload(payload: &HashMap<&str, &str>) -> Option<PopupSettings>
   let y = parse_pos(payload.get("y").unwrap_or(&default_pos))?;
 
   let panel_edge = match payload.get("edge").map(|e| &**e) {
+    Some("top") => Some(PanelEdge::Top { height: 0 }),
+    Some("bottom") => Some(PanelEdge::Bottom { height: 0 }),
     Some("left") => Some(PanelEdge::Left { width: 0 }),
     Some("right") => Some(PanelEdge::Right { width: 0 }),
     _ => None,
+  };
+
+  let insets = match payload
+    .get("insets")
+    .map(|value| value.trim().to_ascii_lowercase())
+    .as_deref()
+  {
+    None => false,
+    Some("false" | "0" | "no" | "off") => false,
+    Some(_) => true,
   };
 
   Some(PopupSettings {
     position: (x, y),
     content: payload.get("content").map(|s| (*s).to_ustr())?,
     panel_edge,
-    insets: payload.get("insets").is_some(),
+    insets,
     monitor: payload.get("monitor").map(|m| (*m).to_ustr()),
   })
 }
@@ -338,3 +370,57 @@ slowshell_registry::register_resources!(
     CommandEntry::payload("popup.close").title("Close Popup")
   ),
 );
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn settings_from_payload_parses_all_edges_and_insets_bool() {
+    for (edge_str, expected) in [
+      ("top", Some(PanelEdge::Top { height: 0 })),
+      ("bottom", Some(PanelEdge::Bottom { height: 0 })),
+      ("left", Some(PanelEdge::Left { width: 0 })),
+      ("right", Some(PanelEdge::Right { width: 0 })),
+    ] {
+      let mut map = HashMap::new();
+      map.insert("content", "menus/sound");
+      map.insert("edge", edge_str);
+      map.insert("insets", "false");
+      let settings = settings_from_payload(&map).unwrap();
+      assert_eq!(settings.panel_edge, expected);
+      assert!(!settings.insets);
+    }
+
+    let mut zero = HashMap::new();
+    zero.insert("content", "menus/sound");
+    zero.insert("insets", "0");
+    assert!(!settings_from_payload(&zero).unwrap().insets);
+
+    let mut enabled = HashMap::new();
+    enabled.insert("content", "menus/sound");
+    enabled.insert("insets", "true");
+    assert!(settings_from_payload(&enabled).unwrap().insets);
+  }
+
+  #[test]
+  fn invalid_popup_payload_is_ignored_without_panicking() {
+    let mut popup = Popup::default();
+    let config = Config::default();
+    let mut store = Store::new();
+
+    for cmd in ["popup.toggle", "popup.open"] {
+      let effect = popup
+        .update(
+          &config,
+          &mut store,
+          &ListenerAction::Payload {
+            name: cmd.to_ustr(),
+            payload: Some(PayloadBox::new(42u32)),
+          },
+        )
+        .unwrap();
+      assert_eq!(effect, ItemEffect::None);
+    }
+  }
+}
