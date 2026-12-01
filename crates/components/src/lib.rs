@@ -264,6 +264,61 @@ pub fn menu_trigger<'a>(
   EventWrapper::new(body, action).into()
 }
 
+#[allow(dead_code)]
+pub(crate) fn format_local_time(format: &str, fallback: &str) -> String {
+  use std::fmt::Write;
+
+  let now = chrono::Local::now();
+  let mut out = String::new();
+  if write!(out, "{}", now.format(format)).is_ok() {
+    return out;
+  }
+
+  out.clear();
+  if write!(out, "{}", now.format(fallback)).is_ok() {
+    out
+  } else {
+    now.format("%H:%M").to_string()
+  }
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct ScrollAccumulator {
+  accum: std::sync::Mutex<f32>,
+}
+
+#[allow(dead_code)]
+impl ScrollAccumulator {
+  pub(crate) fn push(&self, delta: mouse::ScrollDelta, pixel_step: f32) -> i32 {
+    match delta {
+      mouse::ScrollDelta::Lines { y, .. } => {
+        if !y.is_finite() || y == 0.0 {
+          return 0;
+        }
+        if y > 0.0 { 1 } else { -1 }
+      }
+      mouse::ScrollDelta::Pixels { y, .. } => {
+        if !y.is_finite() || y == 0.0 || !pixel_step.is_finite() || pixel_step <= 0.0 {
+          return 0;
+        }
+        let mut accum = self.accum.lock().unwrap();
+        *accum += y;
+        let mut steps = 0;
+        while *accum >= pixel_step {
+          *accum -= pixel_step;
+          steps += 1;
+        }
+        while *accum <= -pixel_step {
+          *accum += pixel_step;
+          steps -= 1;
+        }
+        steps
+      }
+    }
+  }
+}
+
 pub type ComponentFactory = Box<dyn Fn() -> Box<dyn Component> + Send + Sync>;
 pub type Components = HashMap<Ustr, ComponentFactory>;
 
@@ -423,5 +478,31 @@ mod tests {
     } else {
       panic!("Expected ListenerAction::Payload");
     }
+  }
+
+  #[test]
+  fn format_local_time_falls_back_on_invalid_format() {
+    let valid = format_local_time("%Y", "%H:%M");
+    assert_eq!(valid.len(), 4);
+
+    let bad_specifier = format_local_time("%Q", "%H:%M");
+    assert!(bad_specifier.contains(':'));
+
+    let trailing_percent = format_local_time("%", "%H:%M");
+    assert!(trailing_percent.contains(':'));
+  }
+
+  #[test]
+  fn scroll_accumulator_ignores_zero_and_accumulates_pixels() {
+    let acc = ScrollAccumulator::default();
+    assert_eq!(acc.push(mouse::ScrollDelta::Lines { x: 1.0, y: 0.0 }, 20.0), 0);
+    assert_eq!(acc.push(mouse::ScrollDelta::Pixels { x: 5.0, y: 0.0 }, 20.0), 0);
+    assert_eq!(acc.push(mouse::ScrollDelta::Pixels { x: 0.0, y: f32::NAN }, 20.0), 0);
+
+    assert_eq!(acc.push(mouse::ScrollDelta::Pixels { x: 0.0, y: 10.0 }, 20.0), 0);
+    assert_eq!(acc.push(mouse::ScrollDelta::Pixels { x: 0.0, y: 15.0 }, 20.0), 1);
+    assert_eq!(acc.push(mouse::ScrollDelta::Pixels { x: 0.0, y: 15.0 }, 20.0), 1);
+
+    assert_eq!(acc.push(mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 }, 20.0), -1);
   }
 }
