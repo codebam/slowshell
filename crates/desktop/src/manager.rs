@@ -14,10 +14,13 @@ use crate::{
 };
 
 fn activation_event(action: &ListenerAction) -> bool {
-  matches!(
-    action,
-    ListenerAction::Named(_) | ListenerAction::Payload { .. } | ListenerAction::Ipc(_)
-  )
+  match action {
+    ListenerAction::Named(_) | ListenerAction::Payload { .. } | ListenerAction::Ipc(_) => true,
+    ListenerAction::Signal { name, .. } | ListenerAction::Timer { name, .. } => {
+      name.as_ref() == "config.reload"
+    }
+    _ => false,
+  }
 }
 
 pub struct DesktopItems {
@@ -28,6 +31,7 @@ pub struct DesktopItems {
   windows: HashMap<IcedId, usize>,
   window_monitors: HashMap<IcedId, Ustr>,
   window_layers: HashMap<IcedId, Layer>,
+  window_margins: HashMap<IcedId, (i32, i32, i32, i32)>,
   reverse_windows: HashMap<usize, HashSet<IcedId>>,
   subscriptions: HashMap<EventFilter, HashSet<usize>>,
   monitors: Vec<Ustr>,
@@ -48,6 +52,7 @@ impl Default for DesktopItems {
       windows: HashMap::new(),
       window_monitors: HashMap::new(),
       window_layers: HashMap::new(),
+      window_margins: HashMap::new(),
       reverse_windows: HashMap::new(),
       subscriptions: HashMap::new(),
       monitors: Vec::new(),
@@ -122,25 +127,40 @@ impl DesktopItems {
     let first_monitor = self.monitors.first().cloned();
     let launches: Vec<(usize, Ustr)> = {
       let mut result = Vec::new();
+      let mut planned: HashSet<(usize, Ustr)> = HashSet::new();
       for idx in 0..self.items.len() {
         let Some(item) = self.items[idx].as_ref() else {
           continue;
         };
-        if !matches!(item.visibility(), Visibility::Visible) {
+        if !self.active.contains(&idx) {
           continue;
         }
+        let has_window_on = |monitor: &Ustr| {
+          self.reverse_windows.get(&idx).is_some_and(|wids| {
+            wids
+              .iter()
+              .any(|wid| self.window_monitors.get(wid) == Some(monitor))
+          })
+        };
         let scope = item.monitor(config);
         match scope {
           MonitorScope::PerMonitor => {
             for monitor in &self.monitors {
-              if !old_set.contains(monitor) {
+              if !old_set.contains(monitor)
+                && !has_window_on(monitor)
+                && planned.insert((idx, monitor.clone()))
+              {
                 result.push((idx, monitor.clone()));
               }
             }
           }
           MonitorScope::OnMonitors(names) => {
             for name in &names {
-              if new_set.contains(name) && !old_set.contains(name) {
+              if new_set.contains(name)
+                && !old_set.contains(name)
+                && !has_window_on(name)
+                && planned.insert((idx, name.clone()))
+              {
                 result.push((idx, name.clone()));
               }
             }
@@ -149,6 +169,7 @@ impl DesktopItems {
             if new_set.contains(&name)
               && !old_set.contains(&name)
               && !self.reverse_windows.contains_key(&idx)
+              && planned.insert((idx, name.clone()))
             {
               result.push((idx, name));
             }
@@ -156,7 +177,9 @@ impl DesktopItems {
           MonitorScope::Single(None) => {
             if !self.reverse_windows.contains_key(&idx) {
               if let Some(monitor) = &first_monitor {
-                result.push((idx, monitor.clone()));
+                if planned.insert((idx, monitor.clone())) {
+                  result.push((idx, monitor.clone()));
+                }
               }
             }
           }
@@ -185,9 +208,13 @@ impl DesktopItems {
     for wid in wids {
       self.window_monitors.remove(&wid);
       self.window_layers.remove(&wid);
+      self.window_margins.remove(&wid);
       if let Some(idx) = self.windows.remove(&wid) {
         if let Some(set) = self.reverse_windows.get_mut(&idx) {
           set.remove(&wid);
+          if set.is_empty() {
+            self.reverse_windows.remove(&idx);
+          }
         }
       }
       tasks.push(Task::done(Message::RemoveWindow(wid)));
@@ -211,18 +238,28 @@ impl DesktopItems {
       }
     };
     let layer = settings.layer;
+    let margin = settings.margin.unwrap_or((0, 0, 0, 0));
     let (id, task) = Message::open_layer(settings);
     self.windows.insert(id, idx);
     self.window_monitors.insert(id, monitor.clone());
     self.window_layers.insert(id, layer);
+    self.window_margins.insert(id, margin);
     self.reverse_windows.entry(idx).or_default().insert(id);
     self.mark_window_dirty(id);
     task
   }
 
   pub fn register(&mut self, config: &Config, item: Box<dyn DesktopItem>) -> Task<Message> {
+    let id = item.id().to_ustr();
+    let destroy_task = if self.index.contains_key(&id) {
+      Some(self.destroy(id.clone()))
+    } else {
+      None
+    };
+
     let scope = item.monitor(config);
     let vis = item.visibility();
+    let initially_active = matches!(vis, Visibility::Visible | Visibility::Toggleable(true));
     let mut events = item.init_events();
 
     if item.update_strategy() == UpdateWhen::EveryFrame && !events.contains(&EventFilter::Frame) {
@@ -237,7 +274,7 @@ impl DesktopItems {
       }
     };
 
-    let task = if matches!(vis, Visibility::Visible) {
+    let launch_task = if initially_active {
       match scope {
         MonitorScope::Single(monitor) => {
           let monitor =
@@ -268,15 +305,18 @@ impl DesktopItems {
       self.subscriptions.entry(event).or_default().insert(index);
     }
 
-    if matches!(vis, Visibility::Visible) {
+    if initially_active {
       self.active.insert(index);
     }
 
-    self.index.insert(item.id().to_ustr(), index);
+    self.index.insert(id, index);
     self.uninitialized.insert(index);
     self.items[index] = Some(item);
 
-    task
+    match destroy_task {
+      Some(destroy_task) => Task::batch([destroy_task, launch_task]),
+      None => launch_task,
+    }
   }
 
   pub fn deployable(&mut self, deployable: Box<dyn DeployableDesktopItem>) {
@@ -586,21 +626,32 @@ impl DesktopItems {
         .map(|m| m.to_string())
         .unwrap_or_default();
 
-      let desired = self
+      let settings = self
         .items
         .get(idx)
         .and_then(|slot| slot.as_ref())
-        .map(|item| item.layer(config, &monitor).layer);
+        .map(|item| item.layer(config, &monitor));
 
-      let Some(desired) = desired else {
+      let Some(settings) = settings else {
         continue;
       };
 
-      if self.window_layers.get(&wid) != Some(&desired) {
-        self.window_layers.insert(wid, desired);
+      let desired_layer = settings.layer;
+      let desired_margin = settings.margin.unwrap_or((0, 0, 0, 0));
+
+      if self.window_layers.get(&wid) != Some(&desired_layer) {
+        self.window_layers.insert(wid, desired_layer);
         tasks.push(Task::done(Message::LayerChange {
           id: wid,
-          layer: desired,
+          layer: desired_layer,
+        }));
+      }
+
+      if self.window_margins.get(&wid) != Some(&desired_margin) {
+        self.window_margins.insert(wid, desired_margin);
+        tasks.push(Task::done(Message::MarginChange {
+          id: wid,
+          margin: desired_margin,
         }));
       }
     }
@@ -629,12 +680,7 @@ impl DesktopItems {
         let task = Some(self.show_or_sync(config, idx));
         self.active.insert(idx);
         self.mark_item_dirty(idx);
-
-        self.remove_subscriptions(idx);
-        for filter in new_filters {
-          self.subscriptions.entry(filter).or_default().insert(idx);
-        }
-
+        self.replace_subscriptions(idx, new_filters);
         task
       }
       ItemEffect::Hide => {
@@ -663,10 +709,7 @@ impl DesktopItems {
       }
       ItemEffect::ReallyDestroy => Some(self.destroy_idx(idx)),
       ItemEffect::Subscribe(new_filters) => {
-        self.remove_subscriptions(idx);
-        for filter in new_filters {
-          self.subscriptions.entry(filter).or_default().insert(idx);
-        }
+        self.replace_subscriptions(idx, new_filters);
         None
       }
       ItemEffect::Redraw => {
@@ -680,6 +723,7 @@ impl DesktopItems {
         if let Some(wids) = self.reverse_windows.get(&idx) {
           for &wid in wids {
             if let Some(margin) = ws.margin {
+              self.window_margins.insert(wid, margin);
               tasks.push(Task::done(Message::MarginChange { id: wid, margin }));
             }
 
@@ -718,11 +762,33 @@ impl DesktopItems {
         self.windows.remove(&wid);
         self.window_monitors.remove(&wid);
         self.window_layers.remove(&wid);
+        self.window_margins.remove(&wid);
         tasks.push(Task::done(Message::RemoveWindow(wid)));
       }
     }
     self.active.remove(&idx);
     Task::batch(tasks)
+  }
+
+  fn replace_subscriptions(&mut self, idx: usize, new_filters: Vec<EventFilter>) {
+    self.remove_subscriptions(idx);
+    let every_frame = self
+      .items
+      .get(idx)
+      .and_then(|slot| slot.as_ref())
+      .is_some_and(|item| item.update_strategy() == UpdateWhen::EveryFrame);
+
+    for filter in new_filters {
+      self.subscriptions.entry(filter).or_default().insert(idx);
+    }
+
+    if every_frame {
+      self
+        .subscriptions
+        .entry(EventFilter::Frame)
+        .or_default()
+        .insert(idx);
+    }
   }
 
   fn remove_subscriptions(&mut self, idx: usize) {
@@ -1092,5 +1158,174 @@ mod tests {
 
     items.mark_all_dirty();
     assert!(items.take_dirty_windows().is_none());
+  }
+
+  struct MockConfiguredItem {
+    id: &'static str,
+    visibility: Visibility,
+    update_strategy: UpdateWhen,
+    margin: Option<(i32, i32, i32, i32)>,
+  }
+
+  impl DesktopItem for MockConfiguredItem {
+    fn id(&self) -> &str {
+      self.id
+    }
+
+    fn layer(&self, _config: &Config, _monitor: &str) -> NewLayerShellSettings {
+      NewLayerShellSettings {
+        margin: self.margin,
+        ..Default::default()
+      }
+    }
+
+    fn visibility(&self) -> Visibility {
+      self.visibility
+    }
+
+    fn update_strategy(&self) -> UpdateWhen {
+      self.update_strategy
+    }
+
+    fn init_events(&self) -> Vec<EventFilter> {
+      Vec::new()
+    }
+
+    fn update(
+      &mut self,
+      _config: &Config,
+      _store: &mut Store,
+      _event: &ListenerAction,
+    ) -> miette::Result<ItemEffect> {
+      Ok(ItemEffect::None)
+    }
+
+    fn view<'a>(
+      &'a self,
+      _config: &'a Config,
+      _store: &'a Store,
+      _id: IcedId,
+      _monitor: &str,
+    ) -> Element<'a, ItemMessage> {
+      iced::widget::Space::new().into()
+    }
+  }
+
+  #[test]
+  fn destroy_monitor_removes_empty_reverse_windows_entry() {
+    let config = Config::default();
+    let mut items = DesktopItems::new();
+    let _ = items.sync_monitors(&config, vec!["DP-1".into()]);
+
+    let _ = items.register(
+      &config,
+      Box::new(MockConfiguredItem {
+        id: "mon-item",
+        visibility: Visibility::Visible,
+        update_strategy: UpdateWhen::OnEvent,
+        margin: Some((1, 2, 3, 4)),
+      }),
+    );
+
+    let idx = items.index["mon-item"];
+    let wid = *items.reverse_windows[&idx].iter().next().unwrap();
+    assert!(items.window_margins.contains_key(&wid));
+
+    let _ = items.destroy_monitor(&"DP-1".into());
+
+    assert!(!items.reverse_windows.contains_key(&idx));
+    assert!(!items.windows.contains_key(&wid));
+    assert!(!items.window_monitors.contains_key(&wid));
+    assert!(!items.window_layers.contains_key(&wid));
+    assert!(!items.window_margins.contains_key(&wid));
+  }
+
+  #[test]
+  fn subscribe_preserves_frame_filter_for_every_frame_items() {
+    let config = Config::default();
+    let mut items = DesktopItems::new();
+
+    let _ = items.register(
+      &config,
+      Box::new(MockConfiguredItem {
+        id: "frame-item",
+        visibility: Visibility::Toggleable(false),
+        update_strategy: UpdateWhen::EveryFrame,
+        margin: None,
+      }),
+    );
+
+    let idx = items.index["frame-item"];
+    assert!(items.wants_frames());
+
+    let _ = items.apply_effect(
+      &config,
+      idx,
+      ItemEffect::Subscribe(vec![EventFilter::Named("custom.ev".into())]),
+    );
+
+    assert!(items.wants_frames());
+    assert!(
+      items.subscriptions[&EventFilter::Named("custom.ev".into())].contains(&idx)
+    );
+  }
+
+  #[test]
+  fn register_duplicate_id_replaces_previous_item() {
+    let config = Config::default();
+    let mut items = DesktopItems::new();
+    let _ = items.sync_monitors(&config, vec!["DP-1".into()]);
+
+    let _ = items.register(
+      &config,
+      Box::new(MockConfiguredItem {
+        id: "dup-item",
+        visibility: Visibility::Toggleable(true),
+        update_strategy: UpdateWhen::OnEvent,
+        margin: Some((5, 5, 5, 5)),
+      }),
+    );
+    let old_idx = items.index["dup-item"];
+    let old_wid = *items.reverse_windows[&old_idx].iter().next().unwrap();
+
+    let _ = items.register(
+      &config,
+      Box::new(MockConfiguredItem {
+        id: "dup-item",
+        visibility: Visibility::Toggleable(false),
+        update_strategy: UpdateWhen::OnEvent,
+        margin: None,
+      }),
+    );
+
+    assert!(!items.windows.contains_key(&old_wid));
+    assert!(!items.window_margins.contains_key(&old_wid));
+    let new_idx = items.index["dup-item"];
+    assert!(!items.active.contains(&new_idx));
+    assert!(!items.reverse_windows.contains_key(&new_idx));
+  }
+
+  #[test]
+  fn register_toggleable_true_starts_active() {
+    let config = Config::default();
+    let mut items = DesktopItems::new();
+    let _ = items.sync_monitors(&config, vec!["DP-1".into()]);
+
+    let _ = items.register(
+      &config,
+      Box::new(MockConfiguredItem {
+        id: "toggle-item",
+        visibility: Visibility::Toggleable(true),
+        update_strategy: UpdateWhen::OnEvent,
+        margin: Some((4, 8, 12, 16)),
+      }),
+    );
+
+    let idx = items.index["toggle-item"];
+    assert!(items.active.contains(&idx));
+    let wids = &items.reverse_windows[&idx];
+    assert_eq!(wids.len(), 1);
+    let wid = *wids.iter().next().unwrap();
+    assert_eq!(items.window_margins[&wid], (4, 8, 12, 16));
   }
 }
