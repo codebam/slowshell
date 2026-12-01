@@ -73,6 +73,7 @@ pub fn run(
   mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<BluetoothCmd>,
   notify: Option<OwnedFd>,
 ) {
+  let notify = notify.map(Arc::new);
   crate::shared_runtime().spawn(async move {
     loop {
       match bt_loop(&shared, &mut cmd_rx, &notify).await {
@@ -89,7 +90,7 @@ pub fn run(
 async fn bt_loop(
   shared: &SharedBluetoothState,
   cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<BluetoothCmd>,
-  notify: &Option<OwnedFd>,
+  notify: &Option<Arc<OwnedFd>>,
 ) -> miette::Result<()> {
   use miette::IntoDiagnostic;
 
@@ -134,32 +135,43 @@ async fn bt_loop(
 
   loop {
     tokio::select! {
-      Some(cmd) = cmd_rx.recv() => {
-        use std::os::fd::AsRawFd;
+      cmd = cmd_rx.recv() => {
+        let Some(cmd) = cmd else {
+          return Ok(());
+        };
         let conn = conn.clone();
         let shared = shared.clone();
         let adapter_path = adapter_path.clone();
-        let raw_notify = notify.as_ref().map(|f| f.as_raw_fd());
+        let notify = notify.clone();
         crate::shared_runtime().spawn(async move {
-          handle_cmd(&conn, &shared, &adapter_path, cmd).await;
+          handle_cmd(&conn, &shared, &adapter_path, &notify, cmd).await;
           let mut ap = adapter_path.clone();
           refresh_all(&conn, &shared, &mut ap).await.ok();
-          bump_raw(&shared, raw_notify);
+          bump(&shared, &notify);
         });
       }
 
-      Some(_) = added_stream.next() => {
-        refresh_all(&conn, shared, &mut adapter_path).await.ok();
+      ev = added_stream.next() => {
+        if ev.is_none() {
+          return Err(miette::miette!("bluetooth InterfacesAdded stream ended"));
+        }
+        refresh_all(&conn, shared, &mut adapter_path).await?;
         bump(shared, notify);
       }
 
-      Some(_) = removed_stream.next() => {
-        refresh_all(&conn, shared, &mut adapter_path).await.ok();
+      ev = removed_stream.next() => {
+        if ev.is_none() {
+          return Err(miette::miette!("bluetooth InterfacesRemoved stream ended"));
+        }
+        refresh_all(&conn, shared, &mut adapter_path).await?;
         bump(shared, notify);
       }
 
-      Some(_) = props_stream.next() => {
-        refresh_all(&conn, shared, &mut adapter_path).await.ok();
+      ev = props_stream.next() => {
+        if ev.is_none() {
+          return Err(miette::miette!("bluetooth PropertiesChanged stream ended"));
+        }
+        refresh_all(&conn, shared, &mut adapter_path).await?;
         bump(shared, notify);
       }
 
@@ -206,18 +218,16 @@ async fn refresh_all(
     if let Some(props) = ifaces.get(ADAPTER_IFACE) {
       if found_adapter.is_none() || path_str.ends_with("hci0") {
         found_adapter = Some(path_str.to_string());
-        if let Some(Value::Bool(p)) = props.get("Powered") {
-          adapter_powered = *p;
-        }
-        if let Some(Value::Bool(d)) = props.get("Discovering") {
-          adapter_discovering = *d;
-        }
-        if let Some(Value::Bool(disc)) = props.get("Discoverable") {
-          adapter_discoverable = *disc;
-        }
-        if let Some(Value::Str(alias)) = props.get("Alias").or_else(|| props.get("Name")) {
-          adapter_alias = Some(alias.to_string());
-        }
+        adapter_powered = matches!(props.get("Powered"), Some(Value::Bool(true)));
+        adapter_discovering = matches!(props.get("Discovering"), Some(Value::Bool(true)));
+        adapter_discoverable = matches!(props.get("Discoverable"), Some(Value::Bool(true)));
+        adapter_alias = props
+          .get("Alias")
+          .or_else(|| props.get("Name"))
+          .and_then(|v| match v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+          });
       }
     }
 
@@ -284,9 +294,12 @@ async fn refresh_all(
       .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
   });
 
-  if found_adapter.is_some() {
-    *adapter_path = found_adapter.clone();
+  if *adapter_path != found_adapter {
+    let mut menu = shared.menu.lock().unwrap();
+    menu.connecting_device = None;
+    menu.confirming_remove = None;
   }
+  *adapter_path = found_adapter.clone();
 
   shared.powered.store(adapter_powered, Ordering::Relaxed);
   shared
@@ -324,6 +337,7 @@ async fn handle_cmd(
   conn: &zbus::Connection,
   shared: &SharedBluetoothState,
   adapter_path: &Option<String>,
+  notify: &Option<Arc<OwnedFd>>,
   cmd: BluetoothCmd,
 ) {
   let Some(adapter) = adapter_path.as_deref() else {
@@ -409,6 +423,7 @@ async fn handle_cmd(
         let mut menu = shared.menu.lock().unwrap();
         menu.connecting_device = Some(addr.clone());
       }
+      bump(shared, notify);
       eprintln!("[bluetooth] Connecting to {addr} at {dev_path}");
       let res = conn
         .call_method(
@@ -431,7 +446,7 @@ async fn handle_cmd(
           })
           .unwrap_or(false);
         if is_unpaired {
-          let _ = conn
+          match conn
             .call_method(
               Some(BLUEZ_DEST),
               dev_path.as_str(),
@@ -439,30 +454,43 @@ async fn handle_cmd(
               "Pair",
               &(),
             )
-            .await;
-          let _ = conn
-            .call_method(
-              Some(BLUEZ_DEST),
-              dev_path.as_str(),
-              Some(PROPS_IFACE),
-              "Set",
-              &(DEVICE_IFACE, "Trusted", Value::from(true)),
-            )
-            .await;
-          let _ = conn
-            .call_method(
-              Some(BLUEZ_DEST),
-              dev_path.as_str(),
-              Some(DEVICE_IFACE),
-              "Connect",
-              &(),
-            )
-            .await;
+            .await
+          {
+            Ok(_) => {
+              let _ = conn
+                .call_method(
+                  Some(BLUEZ_DEST),
+                  dev_path.as_str(),
+                  Some(PROPS_IFACE),
+                  "Set",
+                  &(DEVICE_IFACE, "Trusted", Value::from(true)),
+                )
+                .await;
+              let _ = conn
+                .call_method(
+                  Some(BLUEZ_DEST),
+                  dev_path.as_str(),
+                  Some(DEVICE_IFACE),
+                  "Connect",
+                  &(),
+                )
+                .await;
+            }
+            Err(e) => {
+              eprintln!("[bluetooth] Pair returned: {e}");
+            }
+          }
         }
       }
       {
         let mut menu = shared.menu.lock().unwrap();
-        menu.connecting_device = None;
+        if menu
+          .connecting_device
+          .as_deref()
+          .is_some_and(|cur| cur.eq_ignore_ascii_case(&addr))
+        {
+          menu.connecting_device = None;
+        }
       }
     }
     BluetoothCmd::Disconnect(addr) => {
@@ -543,17 +571,9 @@ async fn handle_cmd(
   }
 }
 
-fn bump_raw(shared: &SharedBluetoothState, notify_fd: Option<i32>) {
+fn bump(shared: &SharedBluetoothState, notify: &Option<Arc<OwnedFd>>) {
   shared.revision.fetch_add(1, Ordering::SeqCst);
-  if let Some(fd) = notify_fd {
-    let buf = 1u64.to_ne_bytes();
-    unsafe {
-      libc::write(fd, buf.as_ptr() as *const libc::c_void, 8);
-    }
+  if let Some(fd) = notify {
+    crate::util::notify_signal(fd);
   }
-}
-
-fn bump(shared: &SharedBluetoothState, notify: &Option<OwnedFd>) {
-  use std::os::fd::AsRawFd;
-  bump_raw(shared, notify.as_ref().map(|f| f.as_raw_fd()));
 }
