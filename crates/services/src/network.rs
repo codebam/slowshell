@@ -87,6 +87,11 @@ type Sources = futures_util::stream::SelectAll<SourceStream>;
 #[derive(Debug)]
 enum Source {
   RootSignal(&'static str, zbus::Message),
+  ApSignal {
+    dev_path: String,
+    name: &'static str,
+    msg: zbus::Message,
+  },
   RootProps,
   Dev(String),
 }
@@ -101,12 +106,7 @@ impl SourceRegistry {
     let mut all = Sources::new();
 
     let root = zbus::Proxy::new_owned(conn.clone(), DEST, NM_PATH, NM_IFACE).await?;
-    for name in [
-      "DeviceAdded",
-      "DeviceRemoved",
-      "AccessPointAdded",
-      "AccessPointRemoved",
-    ] {
+    for name in ["DeviceAdded", "DeviceRemoved"] {
       let stream = root.receive_signal(name).await?;
       all.push(Box::pin(stream.map(move |m| Source::RootSignal(name, m))));
     }
@@ -121,7 +121,15 @@ impl SourceRegistry {
     })
   }
 
-  async fn ensure_dev(&mut self, conn: &zbus::Connection, path: &str) -> zbus::Result<()> {
+  async fn ensure_dev(
+    &mut self,
+    conn: &zbus::Connection,
+    path: &str,
+    dev_type: u32,
+  ) -> zbus::Result<()> {
+    if dev_type != DEV_WIRELESS && dev_type != DEV_ETHERNET {
+      return Ok(());
+    }
     if self.devs.insert(path.to_string()) {
       let props = zbus::Proxy::new_owned(conn.clone(), DEST, path.to_string(), PROPS_IFACE).await?;
       let stream = props.receive_signal("PropertiesChanged").await?;
@@ -129,6 +137,19 @@ impl SourceRegistry {
       self
         .all
         .push(Box::pin(stream.map(move |_| Source::Dev(p.clone()))));
+
+      if dev_type == DEV_WIRELESS {
+        let wifi = zbus::Proxy::new_owned(conn.clone(), DEST, path.to_string(), WIFI_IFACE).await?;
+        for name in ["AccessPointAdded", "AccessPointRemoved"] {
+          let stream = wifi.receive_signal(name).await?;
+          let dev_path = path.to_string();
+          self.all.push(Box::pin(stream.map(move |msg| Source::ApSignal {
+            dev_path: dev_path.clone(),
+            name,
+            msg,
+          })));
+        }
+      }
     }
     Ok(())
   }
@@ -139,8 +160,8 @@ async fn sync_sources(
   registry: &mut SourceRegistry,
   devices: &HashMap<String, DeviceInfo>,
 ) -> zbus::Result<()> {
-  for path in devices.keys() {
-    registry.ensure_dev(conn, path).await?;
+  for (path, info) in devices {
+    registry.ensure_dev(conn, path, info.dev_type).await?;
   }
   Ok(())
 }
@@ -186,9 +207,10 @@ async fn net_loop(
 
   let mut devices: HashMap<String, DeviceInfo> = HashMap::new();
   let mut aps: HashMap<String, AccessPoint> = HashMap::new();
+  let mut ap_owners: HashMap<String, String> = HashMap::new();
 
   refresh_radio(&conn, shared, notify).await?;
-  refresh_devices(&conn, &mut devices, &mut aps, shared, notify).await?;
+  refresh_devices(&conn, &mut devices, &mut aps, &mut ap_owners, shared, notify).await?;
 
   let mut registry = SourceRegistry::new(&conn).await?;
   sync_sources(&conn, &mut registry, &devices).await?;
@@ -204,6 +226,7 @@ async fn net_loop(
           &conn,
           &mut devices,
           &mut aps,
+          &mut ap_owners,
           shared,
           notify,
           cmd,
@@ -231,8 +254,11 @@ async fn net_loop(
         shared.scanning.store(false, Ordering::Relaxed);
         bump_notify(shared, notify);
       }
-      Some(source) = registry.all.next() => {
-        if let Err(e) = handle_event(&conn, &mut devices, &mut aps, shared, notify, &source).await {
+      source = registry.all.next() => {
+        let Some(source) = source else {
+          return Err(zbus::Error::Failure("network signal stream ended".into()));
+        };
+        if let Err(e) = handle_event(&conn, &mut devices, &mut aps, &mut ap_owners, shared, notify, &source).await {
           eprintln!("[network] event handling failed: {e}");
         }
         sync_sources(&conn, &mut registry, &devices).await?;
@@ -245,32 +271,53 @@ async fn handle_event(
   conn: &zbus::Connection,
   devices: &mut HashMap<String, DeviceInfo>,
   aps: &mut HashMap<String, AccessPoint>,
+  ap_owners: &mut HashMap<String, String>,
   shared: &SharedNetworkState,
   notify: &Option<OwnedFd>,
   source: &Source,
 ) -> zbus::Result<()> {
   match source {
     Source::RootSignal("DeviceAdded", _) | Source::RootSignal("DeviceRemoved", _) => {
-      refresh_devices(conn, devices, aps, shared, notify).await?;
+      refresh_devices(conn, devices, aps, ap_owners, shared, notify).await?;
     }
-    Source::RootSignal("AccessPointAdded", msg) => {
+    Source::ApSignal {
+      dev_path,
+      name: "AccessPointAdded",
+      msg,
+    } => {
       if let Ok((path,)) = msg.body().deserialize::<(OwnedObjectPath,)>() {
-        refresh_ap(conn, &path.to_string(), devices, aps, shared, notify).await?;
+        refresh_ap(
+          conn,
+          dev_path,
+          &path.to_string(),
+          devices,
+          aps,
+          ap_owners,
+          shared,
+          notify,
+        )
+        .await?;
       }
     }
-    Source::RootSignal("AccessPointRemoved", msg) => {
+    Source::ApSignal {
+      name: "AccessPointRemoved",
+      msg,
+      ..
+    } => {
       if let Ok((path,)) = msg.body().deserialize::<(OwnedObjectPath,)>() {
-        aps.remove(&path.to_string());
+        let key = path.to_string();
+        aps.remove(&key);
+        ap_owners.remove(&key);
         publish(shared, devices, aps, notify);
       }
     }
-    Source::RootSignal(_name, _msg) => {}
+    Source::RootSignal(_, _) | Source::ApSignal { .. } => {}
     Source::RootProps => {
       refresh_radio(conn, shared, notify).await?;
     }
     Source::Dev(path) => {
       if devices.contains_key(path) {
-        refresh_device(conn, path, devices, aps, shared, notify).await?;
+        refresh_device(conn, path, devices, aps, ap_owners, shared, notify).await?;
       }
     }
   }
@@ -281,6 +328,7 @@ async fn handle_cmd(
   conn: &zbus::Connection,
   devices: &mut HashMap<String, DeviceInfo>,
   aps: &mut HashMap<String, AccessPoint>,
+  ap_owners: &mut HashMap<String, String>,
   shared: &SharedNetworkState,
   notify: &Option<OwnedFd>,
   cmd: NetCmd,
@@ -295,7 +343,7 @@ async fn handle_cmd(
         Err(e) => eprintln!("[network] connect failed: {e}"),
       }
       *shared.saved_ssids.lock().unwrap() = None;
-      refresh_devices(conn, devices, aps, shared, notify).await?;
+      refresh_devices(conn, devices, aps, ap_owners, shared, notify).await?;
       Ok((false, false))
     }
     NetCmd::DisconnectWifi => {
@@ -306,7 +354,7 @@ async fn handle_cmd(
         eprintln!("[network] wifi disconnect failed: {e}");
       }
       *shared.saved_ssids.lock().unwrap() = None;
-      refresh_devices(conn, devices, aps, shared, notify).await?;
+      refresh_devices(conn, devices, aps, ap_owners, shared, notify).await?;
       Ok((false, false))
     }
     NetCmd::WiredConnect => {
@@ -316,7 +364,7 @@ async fn handle_cmd(
       if let Err(e) = res {
         eprintln!("[network] wired toggle failed: {e}");
       }
-      refresh_devices(conn, devices, aps, shared, notify).await?;
+      refresh_devices(conn, devices, aps, ap_owners, shared, notify).await?;
       Ok((false, false))
     }
     NetCmd::ToggleWifi => {
@@ -376,10 +424,7 @@ async fn connect_to_network(
         let settings = build_settings(ssid, password.as_deref());
         let options: HashMap<String, Value> = HashMap::new();
         let reply = root
-          .call_method(
-            "AddAndActivateConnection2",
-            &(settings, dev, ap_path, options, 0_i32),
-          )
+          .call_method("AddAndActivateConnection2", &(settings, dev, ap_path, options))
           .await;
         match reply {
           Ok(_) => {}
@@ -533,6 +578,7 @@ async fn refresh_devices(
   conn: &zbus::Connection,
   devices: &mut HashMap<String, DeviceInfo>,
   aps: &mut HashMap<String, AccessPoint>,
+  ap_owners: &mut HashMap<String, String>,
   shared: &SharedNetworkState,
   notify: &Option<OwnedFd>,
 ) -> zbus::Result<()> {
@@ -549,12 +595,18 @@ async fn refresh_devices(
     let Ok(info) = fetch_device(conn, &key).await else {
       continue;
     };
-    if info.dev_type == DEV_WIRELESS && !aps_alive_for(&key, aps) {
-      let _ = refresh_aps_for(conn, &key, aps).await;
+    if info.dev_type == DEV_WIRELESS {
+      let _ = refresh_aps_for(conn, &key, aps, ap_owners).await;
     }
     devices.insert(key, info);
   }
   devices.retain(|key, _| seen.contains(key));
+  aps.retain(|ap_path, _| {
+    ap_owners
+      .get(ap_path)
+      .is_some_and(|owner| seen.contains(owner))
+  });
+  ap_owners.retain(|ap_path, _| aps.contains_key(ap_path));
 
   let saved = load_saved_ssids(conn, shared).await;
   mark_saved(aps, &saved);
@@ -568,12 +620,13 @@ async fn refresh_device(
   path: &str,
   devices: &mut HashMap<String, DeviceInfo>,
   aps: &mut HashMap<String, AccessPoint>,
+  ap_owners: &mut HashMap<String, String>,
   shared: &SharedNetworkState,
   notify: &Option<OwnedFd>,
 ) -> zbus::Result<()> {
   let info = fetch_device(conn, path).await?;
   if info.dev_type == DEV_WIRELESS {
-    refresh_aps_for(conn, path, aps).await?;
+    refresh_aps_for(conn, path, aps, ap_owners).await?;
   }
   devices.insert(path.to_string(), info);
   let saved = load_saved_ssids(conn, shared).await;
@@ -664,13 +717,7 @@ async fn fetch_ip4(conn: &zbus::Connection, path: &str) -> Vec<String> {
 }
 
 fn format_ipv4(v: u32) -> String {
-  format!(
-    "{}.{}.{}.{}",
-    (v >> 24) & 0xff,
-    (v >> 16) & 0xff,
-    (v >> 8) & 0xff,
-    v & 0xff
-  )
+  std::net::Ipv4Addr::from(v.to_ne_bytes()).to_string()
 }
 
 async fn load_saved_ssids(conn: &zbus::Connection, shared: &SharedNetworkState) -> HashSet<String> {
@@ -747,42 +794,52 @@ fn mark_saved(aps: &mut HashMap<String, AccessPoint>, saved: &HashSet<String>) {
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_ap(
   conn: &zbus::Connection,
+  dev_path: &str,
   path: &str,
   devices: &mut HashMap<String, DeviceInfo>,
   aps: &mut HashMap<String, AccessPoint>,
+  ap_owners: &mut HashMap<String, String>,
   shared: &SharedNetworkState,
   notify: &Option<OwnedFd>,
 ) -> zbus::Result<()> {
   let ap = fetch_ap(conn, path).await?;
   aps.insert(path.to_string(), ap);
+  ap_owners.insert(path.to_string(), dev_path.to_string());
   let saved = load_saved_ssids(conn, shared).await;
   mark_saved(aps, &saved);
   publish(shared, devices, aps, notify);
   Ok(())
 }
 
-fn aps_alive_for(_dev_path: &str, _aps: &HashMap<String, AccessPoint>) -> bool {
-  !_aps.is_empty()
-}
-
 async fn refresh_aps_for(
   conn: &zbus::Connection,
   dev_path: &str,
   aps: &mut HashMap<String, AccessPoint>,
+  ap_owners: &mut HashMap<String, String>,
 ) -> zbus::Result<()> {
   let wifi = zbus::Proxy::new_owned(conn.clone(), DEST, dev_path.to_string(), WIFI_IFACE).await?;
   let paths: Vec<OwnedObjectPath> = wifi
     .get_property::<Vec<OwnedObjectPath>>("AccessPoints")
     .await
     .unwrap_or_default();
+  let mut seen_aps = HashSet::with_capacity(paths.len());
   for p in paths {
     let key = p.to_string();
-    if !aps.contains_key(&key) {
-      aps.insert(key.clone(), fetch_ap(conn, &key).await?);
+    seen_aps.insert(key.clone());
+    ap_owners.insert(key.clone(), dev_path.to_string());
+    if let Ok(ap) = fetch_ap(conn, &key).await {
+      aps.insert(key, ap);
     }
   }
+  aps.retain(|ap_path, _| {
+    ap_owners
+      .get(ap_path)
+      .is_none_or(|owner| owner != dev_path || seen_aps.contains(ap_path))
+  });
+  ap_owners.retain(|ap_path, _| aps.contains_key(ap_path));
   Ok(())
 }
 
