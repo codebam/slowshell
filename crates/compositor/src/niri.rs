@@ -1,6 +1,6 @@
 use std::{
   collections::HashMap,
-  io::{BufRead, BufReader, Write},
+  io::{Read, Write},
   os::{fd::AsRawFd, unix::net::UnixStream},
   time::{Duration, Instant},
 };
@@ -19,11 +19,20 @@ use crate::{Compositor, CompositorState};
 
 const GEOMETRY_TTL: Duration = Duration::from_secs(10);
 
+fn take_line(buf: &mut Vec<u8>) -> Option<String> {
+  let pos = buf.iter().position(|&b| b == b'\n')?;
+  let line: Vec<u8> = buf.drain(..=pos).collect();
+  let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+  let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+  Some(String::from_utf8_lossy(trimmed).into_owned())
+}
+
 #[derive(Default)]
 pub struct NiriCompositor {
   state: CompositorState,
   _state: EventStreamState,
-  reader: Option<BufReader<UnixStream>>,
+  stream: Option<UnixStream>,
+  read_buf: Vec<u8>,
   cmd_socket: Option<niri_ipc::socket::Socket>,
   geometry: HashMap<String, (u32, u32, f64)>,
   geometry_updated_at: Option<Instant>,
@@ -93,6 +102,7 @@ impl Compositor for NiriCompositor {
           .windows
           .get(&id)
           .and_then(|window| window.pid)
+          .filter(|pid| *pid > 0)
           .ok_or_else(|| miette::miette!("niri does not know the pid of window {id}"))?;
 
         nix::sys::signal::kill(
@@ -168,12 +178,23 @@ impl Compositor for NiriCompositor {
       .into_diagnostic()?;
     stream.flush().into_diagnostic()?;
 
-    let mut reader = BufReader::new(stream);
+    self.read_buf.clear();
+    self.stream = None;
 
-    let mut line = String::new();
-    reader.read_line(&mut line).into_diagnostic()?;
+    let mut chunk = [0u8; 4096];
+    let handshake_line = loop {
+      if let Some(line) = take_line(&mut self.read_buf) {
+        break line;
+      }
+      match stream.read(&mut chunk) {
+        Ok(0) => return Err(miette::miette!("Niri stream closed during handshake")),
+        Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(e) => return Err(e).into_diagnostic(),
+      }
+    };
 
-    let reply: niri_ipc::Reply = serde_json::from_str(&line)
+    let reply: niri_ipc::Reply = serde_json::from_str(&handshake_line)
       .into_diagnostic()
       .context("Failed to parse handshake")?;
     if let Err(e) = reply {
@@ -181,17 +202,24 @@ impl Compositor for NiriCompositor {
     }
 
     self._state = niri_ipc::state::EventStreamState::default();
-    reader
-      .get_ref()
+    while let Some(init_line) = take_line(&mut self.read_buf) {
+      if let Ok(event) = serde_json::from_str::<niri_ipc::Event>(&init_line) {
+        self._state.apply(event);
+      }
+    }
+
+    stream
       .set_read_timeout(Some(std::time::Duration::from_millis(500)))
       .into_diagnostic()?;
     loop {
-      let mut init_line = String::new();
-      match reader.read_line(&mut init_line) {
+      match stream.read(&mut chunk) {
         Ok(0) => break,
-        Ok(_) => {
-          if let Ok(event) = serde_json::from_str::<niri_ipc::Event>(&init_line) {
-            self._state.apply(event);
+        Ok(n) => {
+          self.read_buf.extend_from_slice(&chunk[..n]);
+          while let Some(init_line) = take_line(&mut self.read_buf) {
+            if let Ok(event) = serde_json::from_str::<niri_ipc::Event>(&init_line) {
+              self._state.apply(event);
+            }
           }
         }
         Err(e)
@@ -200,60 +228,66 @@ impl Compositor for NiriCompositor {
         {
           break;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
         Err(e) => return Err(e).into_diagnostic(),
       }
     }
-    reader.get_ref().set_read_timeout(None).into_diagnostic()?;
+    stream.set_read_timeout(None).into_diagnostic()?;
 
-    reader.get_ref().set_nonblocking(true).into_diagnostic()?;
+    stream.set_nonblocking(true).into_diagnostic()?;
 
-    let fd = reader.get_ref().as_raw_fd();
+    let fd = stream.as_raw_fd();
     listeners.flag(fd, EpollFlags::EPOLLIN | EpollFlags::EPOLLET);
     listeners.action(fd, ListenerAction::UpdateCompositor(CompositorEvent::ALL));
 
-    self.reader = Some(reader);
+    self.stream = Some(stream);
     self.apply_compositor_state()?;
 
     Ok(Void)
   }
 
   fn update_state(&mut self, _store: Option<&Store>) -> Result<CompositorEvent> {
-    let reader = self
-      .reader
-      .as_mut()
-      .ok_or_else(|| miette::miette!("Stream not initialized"))?;
+    let mut eof = false;
+    {
+      let stream = self
+        .stream
+        .as_mut()
+        .ok_or_else(|| miette::miette!("Stream not initialized"))?;
 
-    let mut line = String::new();
-    let mut changed = CompositorEvent::NONE;
-
-    loop {
-      line.clear();
-      match reader.read_line(&mut line) {
-        Ok(0) => {
-          // EOF: socket was closed by niri
-          self.reader = None;
-          return Err(miette::miette!("Niri stream closed (EOF)"));
-        }
-
-        Ok(_) => match serde_json::from_str::<niri_ipc::Event>(&line) {
-          Ok(event) => {
-            if !accepts(&self._state, &event) {
-              eprintln!("skipping niri event for unknown workspace: {event:?}");
-              continue;
-            }
-
-            changed |= event_mask(&event);
-            self._state.apply(event);
+      let mut chunk = [0u8; 8192];
+      loop {
+        match stream.read(&mut chunk) {
+          Ok(0) => {
+            eof = true;
+            break;
           }
-          Err(e) => eprintln!("[compositor] failed to parse niri event ({e}): {line}"),
-        },
-
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-          break;
+          Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
+          Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+          Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+          Err(e) => return Err(e).into_diagnostic(),
         }
-
-        Err(e) => return Err(e).into_diagnostic(),
       }
+    }
+
+    let mut changed = CompositorEvent::NONE;
+    while let Some(line) = take_line(&mut self.read_buf) {
+      match serde_json::from_str::<niri_ipc::Event>(&line) {
+        Ok(event) => {
+          if !accepts(&self._state, &event) {
+            eprintln!("skipping niri event for unknown workspace: {event:?}");
+            continue;
+          }
+
+          changed |= event_mask(&event);
+          self._state.apply(event);
+        }
+        Err(e) => eprintln!("[compositor] failed to parse niri event ({e}): {line}"),
+      }
+    }
+
+    if eof {
+      self.stream = None;
+      return Err(miette::miette!("Niri stream closed (EOF)"));
     }
 
     if changed.is_empty() {
@@ -293,11 +327,12 @@ impl NiriCompositor {
       self.apply_workspaces();
     }
 
+    let mut geometry_refreshed = false;
     if monitors_changed || self.geometry_is_stale() {
-      self.refresh_geometry();
+      geometry_refreshed = self.refresh_geometry();
     }
 
-    if workspaces_changed || monitors_changed {
+    if workspaces_changed || monitors_changed || geometry_refreshed {
       self.apply_monitors();
     }
 
@@ -420,10 +455,13 @@ impl NiriCompositor {
       .map_or(true, |updated| updated.elapsed() > GEOMETRY_TTL)
   }
 
-  fn refresh_geometry(&mut self) {
+  fn refresh_geometry(&mut self) -> bool {
     if let Some(geometry) = self.query_output_geometry() {
       self.geometry = geometry;
       self.geometry_updated_at = Some(Instant::now());
+      true
+    } else {
+      false
     }
   }
 
@@ -431,9 +469,13 @@ impl NiriCompositor {
     let mut geometry = HashMap::new();
 
     let socket = self.get_or_connect_cmd_socket().ok()?;
-    let Ok(Ok(niri_ipc::Response::Outputs(outputs))) = socket.send(niri_ipc::Request::Outputs)
-    else {
-      return None;
+    let outputs = match socket.send(niri_ipc::Request::Outputs) {
+      Ok(Ok(niri_ipc::Response::Outputs(outputs))) => outputs,
+      Ok(_) => return None,
+      Err(_) => {
+        self.cmd_socket = None;
+        return None;
+      }
     };
 
     for (name, output) in outputs {
@@ -543,5 +585,19 @@ mod tests {
       event_mask(&Event::ConfigLoaded { failed: false }),
       CompositorEvent::NONE
     );
+  }
+
+  #[test]
+  fn take_line_preserves_partial_bytes_between_reads() {
+    let mut buf = b"{\"Ok\":\"Handled\"}\n{\"Workspaces".to_vec();
+    assert_eq!(take_line(&mut buf).as_deref(), Some("{\"Ok\":\"Handled\"}"));
+    assert!(take_line(&mut buf).is_none());
+
+    buf.extend_from_slice(b"Changed\":{}}\r\nnext");
+    assert_eq!(
+      take_line(&mut buf).as_deref(),
+      Some("{\"WorkspacesChanged\":{}}")
+    );
+    assert_eq!(buf, b"next");
   }
 }

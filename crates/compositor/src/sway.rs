@@ -60,14 +60,12 @@ struct SwayRect {
   height: i64,
 }
 
-fn logical_length(value: i64, scale: f64) -> u64 {
-  (value.max(0) as f64 / scale.max(1.0).round()).round() as u64
-}
-
 #[derive(Debug, Deserialize)]
 struct SwayOutput {
   #[serde(default)]
   name: String,
+  #[serde(default)]
+  active: bool,
   rect: SwayRect,
   #[serde(default)]
   scale: Option<f64>,
@@ -115,7 +113,7 @@ impl SwayNode {
     self.app_id.is_some() || self.window_properties.is_some()
   }
 
-  fn to_window(&self, scale: f64) -> Window {
+  fn to_window(&self) -> Window {
     let mut metadata = HashMap::new();
 
     if let Some(pid) = self.pid.filter(|pid| *pid > 0) {
@@ -123,8 +121,8 @@ impl SwayNode {
     }
 
     if let Some(rect) = &self.rect {
-      let width = logical_length(rect.width, scale);
-      let height = logical_length(rect.height, scale);
+      let width = rect.width.max(0) as u64;
+      let height = rect.height.max(0) as u64;
 
       if width > 0 && height > 0 {
         metadata.insert(Window::META_WIDTH.to_string(), width.to_string());
@@ -173,18 +171,25 @@ pub struct WlrCompositor {
   buf: Vec<u8>,
 }
 
+fn quote_sway_arg(value: &str) -> String {
+  let mut out = String::with_capacity(value.len() + 2);
+  out.push('"');
+  for ch in value.chars() {
+    match ch {
+      '\\' | '"' => {
+        out.push('\\');
+        out.push(ch);
+      }
+      _ => out.push(ch),
+    }
+  }
+  out.push('"');
+  out
+}
+
 impl WlrCompositor {
   pub fn new() -> Self {
     Self::default()
-  }
-
-  fn window_scale(&self) -> f64 {
-    self
-      .state
-      .monitors
-      .values()
-      .map(|monitor| monitor.scale)
-      .fold(1.0, f64::max)
   }
 
   fn get_or_connect_cmd_socket(&mut self) -> Result<&mut UnixStream> {
@@ -220,16 +225,14 @@ impl WlrCompositor {
       CompositorCommand::FocusWindow(id) => format!("[con_id={id}] focus"),
       CompositorCommand::CloseWindow(id) => format!("[con_id={id}] kill"),
       CompositorCommand::KillWindow(id) => format!("[con_id={id}] kill"),
-      CompositorCommand::FocusMonitor(name) => format!("focus output {name}"),
+      CompositorCommand::FocusMonitor(name) => format!("focus output {}", quote_sway_arg(&name)),
       CompositorCommand::Custom(content) => {
         content.as_this::<String>().cloned().unwrap_or_default()
       }
     };
 
     let stream = self.get_or_connect_cmd_socket()?;
-    let payload = serde_json::to_vec(&command).into_diagnostic()?;
-
-    write_frame(stream, RUN_COMMAND, &payload)?;
+    write_frame(stream, RUN_COMMAND, command.as_bytes())?;
 
     let (_, reply) = read_frame(stream)?;
     let reply: serde_json::Value = serde_json::from_slice(&reply).into_diagnostic()?;
@@ -264,7 +267,7 @@ impl WlrCompositor {
     let tree: SwayNode = self.query(GET_TREE)?;
 
     let active_window = focused_window(&tree).map(|node| {
-      let mut window = node.to_window(self.window_scale());
+      let mut window = node.to_window();
       window.is_active = true;
       window
     });
@@ -276,7 +279,7 @@ impl WlrCompositor {
 
     self.state.active_windows = windows
       .into_iter()
-      .map(|node| node.to_window(self.window_scale()))
+      .map(|node| node.to_window())
       .collect();
 
     self.state.overview_active = false;
@@ -305,7 +308,7 @@ impl WlrCompositor {
           window.is_active = window.id == id;
         }
 
-        let mut active = event.container.to_window(self.window_scale());
+        let mut active = event.container.to_window();
         active.is_active = true;
         self.state.active_window = Some(active);
 
@@ -314,6 +317,7 @@ impl WlrCompositor {
 
       "title" => {
         let id = event.container.id.max(0) as u64;
+        let title = event.container.name.clone().unwrap_or_default();
         let Some(window) = self
           .state
           .active_windows
@@ -323,7 +327,12 @@ impl WlrCompositor {
           return WindowEventOutcome::Resync;
         };
 
-        window.title = event.container.name.clone().unwrap_or_default();
+        window.title = title.clone();
+        if let Some(active) = self.state.active_window.as_mut()
+          && active.id == id
+        {
+          active.title = title;
+        }
         WindowEventOutcome::Applied(CompositorEvent::WINDOWS)
       }
 
@@ -382,6 +391,7 @@ impl WlrCompositor {
 
     self.state.monitors = outputs
       .iter()
+      .filter(|output| output.active)
       .map(|output| {
         let active = workspaces
           .iter()
@@ -622,6 +632,7 @@ mod tests {
   fn title_events_patch_the_window() {
     let mut compositor = WlrCompositor::default();
     compositor.state.active_windows = vec![window(1, "old", true)];
+    compositor.state.active_window = Some(window(1, "old", true));
 
     let outcome = compositor.apply_window_event(&window_event(
       r#"{"change":"title","container":{"id":1,"name":"new title"}}"#,
@@ -632,6 +643,14 @@ mod tests {
     };
     assert_eq!(areas, CompositorEvent::WINDOWS);
     assert_eq!(compositor.state.active_windows[0].title, "new title");
+    assert_eq!(
+      compositor
+        .state
+        .active_window
+        .as_ref()
+        .map(|w| w.title.as_str()),
+      Some("new title")
+    );
   }
 
   #[test]
@@ -699,5 +718,43 @@ mod tests {
       };
       assert!(areas.is_empty(), "{change} changes nothing we track");
     }
+  }
+
+  #[test]
+  fn focus_monitor_quotes_and_escapes_output_name() {
+    assert_eq!(quote_sway_arg("DP-1"), r#""DP-1""#);
+    assert_eq!(quote_sway_arg(r#"DP "1"\x"#), r#""DP \"1\"\\x""#);
+  }
+
+  #[test]
+  fn window_sizes_preserve_logical_rect_dimensions() {
+    let node = SwayNode {
+      id: 7,
+      name: Some("term".into()),
+      app_id: Some("foot".into()),
+      focused: true,
+      rect: Some(SwayRect {
+        width: 1920,
+        height: 1080,
+      }),
+      ..Default::default()
+    };
+    let win = node.to_window();
+    assert_eq!(win.metadata.get(Window::META_WIDTH).map(String::as_str), Some("1920"));
+    assert_eq!(win.metadata.get(Window::META_HEIGHT).map(String::as_str), Some("1080"));
+  }
+
+  #[test]
+  fn sway_output_deserializes_active_flag() {
+    let outputs: Vec<SwayOutput> = serde_json::from_str(
+      r#"[{"name":"DP-1","active":true,"rect":{"width":1920,"height":1080},"scale":2.0},{"name":"HDMI-1","active":false,"rect":{"width":0,"height":0}}]"#,
+    )
+    .unwrap();
+    let active: Vec<&str> = outputs
+      .iter()
+      .filter(|o| o.active)
+      .map(|o| o.name.as_str())
+      .collect();
+    assert_eq!(active, vec!["DP-1"]);
   }
 }
