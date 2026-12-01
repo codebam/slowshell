@@ -248,7 +248,7 @@ fn ap_row<'a>(config: &'a Config, net: &AccessPoint, id: IcedId) -> Element<'a, 
 
   let name: Element<'a, ItemMessage> = if net.secured {
     let lock = Icon::new("network-wireless-encrypted-symbolic")
-      .size((icon_size - 4).max(8))
+      .size(icon_size.saturating_sub(4).max(8))
       .color(faded);
     row![name, lock].spacing(4).into()
   } else {
@@ -515,13 +515,34 @@ impl Renderable for NetworkRenderable {
     ]
   }
 
+  fn close(&mut self, store: &mut Store) {
+    if let Some(shared) = store.borrow::<SharedNetworkState>() {
+      let mut menu = shared.menu.lock().unwrap_or_else(|e| e.into_inner());
+      menu.password.clear();
+      menu.selected_ssid = None;
+      menu.info_ssid = None;
+    }
+  }
+
   fn on_event(
     &mut self,
     _config: &Config,
     _store: &mut Store,
-    _event: &ListenerAction,
+    event: &ListenerAction,
   ) -> Option<ItemEffect> {
-    Some(ItemEffect::Redraw)
+    match event {
+      ListenerAction::Signal { name, fd } if name.as_ref() == "component/network.changed" => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Named(name) if name.as_ref() == "component/network.changed" => {
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Payload { name, .. } if name.as_ref() == "network.password" => {
+        Some(ItemEffect::Redraw)
+      }
+      _ => None,
+    }
   }
 
   fn view<'a>(
@@ -538,13 +559,17 @@ impl Renderable for NetworkRenderable {
     let mut children: Vec<Element<'a, ItemMessage>> = Vec::new();
 
     if let Some(shared) = store.borrow::<SharedNetworkState>() {
-      let inner = shared.state.lock().unwrap().clone();
+      let inner = shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
       let wifi_enabled = shared
         .wifi_enabled
         .load(std::sync::atomic::Ordering::Relaxed);
       let scanning = shared.scanning.load(std::sync::atomic::Ordering::Relaxed);
       let (selected, password, info_ssid) = {
-        let menu = shared.menu.lock().unwrap();
+        let menu = shared.menu.lock().unwrap_or_else(|e| e.into_inner());
         (
           menu.selected_ssid.clone(),
           menu.password.clone(),

@@ -63,6 +63,10 @@ impl Renderable for ClockRenderable {
   }
 
   fn close(&mut self, store: &mut Store) {
+    if let Ok(mut offset) = self.offset.lock() {
+      *offset = 0;
+    }
+
     let Ok(mut timer) = self.timer_fd.lock() else {
       return;
     };
@@ -80,6 +84,11 @@ impl Renderable for ClockRenderable {
   ) -> Option<ItemEffect> {
     match event {
       ListenerAction::Timer { name, .. } if name.as_ref() == CLOCK_TICK => Some(ItemEffect::Redraw),
+      ListenerAction::Signal { name, fd } if name.as_ref() == CLOCK_TICK => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Named(name) if name.as_ref() == CLOCK_TICK => Some(ItemEffect::Redraw),
       _ => None,
     }
   }
@@ -94,8 +103,8 @@ impl Renderable for ClockRenderable {
     };
 
     *offset = match *kind {
-      Self::PREVIOUS => *offset - 1,
-      Self::NEXT => *offset + 1,
+      Self::PREVIOUS => offset.saturating_sub(1).clamp(-12_000, 12_000),
+      Self::NEXT => offset.saturating_add(1).clamp(-12_000, 12_000),
       Self::TODAY => 0,
       _ => return None,
     };
@@ -366,4 +375,23 @@ fn month_label((year, month): (i32, u32)) -> String {
   NaiveDate::from_ymd_opt(year, month, 1)
     .map(|date| date.format("%B %Y").to_string())
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn shift_month_handles_year_rollovers() {
+    assert_eq!(shift_month(2025, 1, -1), (2024, 12));
+    assert_eq!(shift_month(2024, 12, 1), (2025, 1));
+    assert_eq!(shift_month(2024, 3, -14), (2023, 1));
+  }
+
+  #[test]
+  fn days_in_month_handles_leap_years() {
+    assert_eq!(days_in_month(2024, 2), 29);
+    assert_eq!(days_in_month(2025, 2), 28);
+    assert_eq!(days_in_month(2025, 12), 31);
+  }
 }

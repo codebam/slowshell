@@ -68,6 +68,26 @@ impl Renderable for SoundRenderable {
     ]
   }
 
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    _store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Signal { name, fd }
+        if &**name == AUDIO_CHANGED || &**name == MPRIS_CHANGED =>
+      {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Named(name) if &**name == AUDIO_CHANGED || &**name == MPRIS_CHANGED => {
+        Some(ItemEffect::Redraw)
+      }
+      _ => None,
+    }
+  }
+
   fn view<'a>(
     &self,
     config: &'a Config,
@@ -80,11 +100,30 @@ impl Renderable for SoundRenderable {
     let mut children: Vec<Element<'a, ItemMessage>> = Vec::new();
 
     if let Some(shared) = store.borrow::<SharedAudioState>() {
-      let state = shared.state.lock().unwrap().clone();
-      let player = shared.player.lock().unwrap().clone();
-      let players = shared.players.lock().unwrap().clone();
+      let state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+      let player = shared
+        .player
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+      let players = shared
+        .players
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
-      let (vol, muted) = (state.volume, state.muted);
+      let (vol, muted) = (
+        if state.volume.is_finite() {
+          state.volume.clamp(0.0, 1.5)
+        } else {
+          0.0
+        },
+        state.muted,
+      );
 
       children.push(render_header(config, id, vol, muted));
       children.push(render_volume_slider(config, vol, muted, id));
@@ -281,11 +320,15 @@ fn render_mpris_card<'a>(
   } else {
     theme.subtext
   };
+  let can_go_previous = player.can_go_previous;
   let prev_icon: Element<'a, ItemMessage> = Icon::new("media-skip-backward-symbolic")
     .size(14)
     .color(prev_color)
     .into();
   let prev_btn = clickable(prev_icon, move |_, _, _| {
+    if !can_go_previous {
+      return None;
+    }
     Some(SoundAction::Previous.message(id))
   });
 
@@ -307,11 +350,15 @@ fn render_mpris_card<'a>(
   } else {
     theme.subtext
   };
+  let can_go_next = player.can_go_next;
   let next_icon: Element<'a, ItemMessage> = Icon::new("media-skip-forward-symbolic")
     .size(14)
     .color(next_color)
     .into();
   let next_btn = clickable(next_icon, move |_, _, _| {
+    if !can_go_next {
+      return None;
+    }
     Some(SoundAction::Next.message(id))
   });
 

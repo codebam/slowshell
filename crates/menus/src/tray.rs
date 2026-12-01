@@ -25,12 +25,21 @@ pub struct TrayRenderable;
 
 impl TrayRenderable {
   fn selected_menu(shared: &SharedTrayState) -> Option<(String, Option<String>, Arc<TrayMenu>)> {
-    let address = shared.selected.lock().unwrap().clone()?;
-    let menu = shared.menus.lock().unwrap().get(&address).cloned()?;
+    let address = shared
+      .selected
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()?;
+    let menu = shared
+      .menus
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(&address)
+      .cloned()?;
     let menu_path = shared
       .state
       .lock()
-      .unwrap()
+      .unwrap_or_else(|e| e.into_inner())
       .items
       .iter()
       .find(|i| i.address == address)
@@ -198,7 +207,7 @@ fn menu_row<'a>(
           submenu_id,
         });
       }
-      let mut nav = shared.nav.lock().unwrap();
+      let mut nav = shared.nav.lock().unwrap_or_else(|e| e.into_inner());
       Arc::make_mut(&mut nav).push(submenu_id);
       Some(ItemMessage::Effect(id, ItemEffect::Redraw))
     } else {
@@ -271,16 +280,40 @@ fn back_row<'a>(
     if !matches!(button, mouse::Button::Left) {
       return None;
     }
-    let mut nav = shared.nav.lock().unwrap();
+    let mut nav = shared.nav.lock().unwrap_or_else(|e| e.into_inner());
     Arc::make_mut(&mut nav).pop();
     Some(ItemMessage::Effect(id, ItemEffect::Redraw))
   })
+  .capture(true)
   .into()
 }
 
 impl Renderable for TrayRenderable {
   fn events(&self, _store: &Store) -> Vec<EventFilter> {
     vec![EventFilter::Named(TICK.into())]
+  }
+
+  fn close(&mut self, store: &mut Store) {
+    if let Some(shared) = store.borrow::<SharedTrayState>() {
+      shared.reset_nav();
+    }
+  }
+
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    _store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Signal { name, fd } if &**name == TICK => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Named(name) if &**name == TICK => Some(ItemEffect::Redraw),
+      ListenerAction::Timer { name, .. } if &**name == TICK => Some(ItemEffect::Redraw),
+      _ => None,
+    }
   }
 
   fn view<'a>(
@@ -296,7 +329,11 @@ impl Renderable for TrayRenderable {
     let mut children: Vec<Element<'a, ItemMessage>> = Vec::new();
 
     if let Some(shared) = store.borrow::<SharedTrayState>() {
-      let nav = shared.nav.lock().unwrap().clone();
+      let nav = shared
+        .nav
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
       let selected = Self::selected_menu(shared);
       let empty_menu = Arc::new(TrayMenu {
@@ -310,7 +347,7 @@ impl Renderable for TrayRenderable {
 
       let (frame_items, valid_depth) = resolve_submenu(tray_menu.submenus.as_slice(), &nav);
       if valid_depth < nav.len() {
-        let mut guard = shared.nav.lock().unwrap();
+        let mut guard = shared.nav.lock().unwrap_or_else(|e| e.into_inner());
         if **guard == *nav {
           Arc::make_mut(&mut guard).truncate(valid_depth);
         }

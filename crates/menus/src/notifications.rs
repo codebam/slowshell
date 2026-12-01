@@ -86,6 +86,22 @@ impl Renderable for NotificationsRenderable {
     vec![EventFilter::Named(NOTIF_CHANGED.into())]
   }
 
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    _store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Signal { name, fd } if &**name == NOTIF_CHANGED => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Named(name) if &**name == NOTIF_CHANGED => Some(ItemEffect::Redraw),
+      _ => None,
+    }
+  }
+
   fn view<'a>(
     &self,
     config: &'a Config,
@@ -100,9 +116,11 @@ impl Renderable for NotificationsRenderable {
     if let Some(shared) = store.borrow::<SharedNotificationState>() {
       let is_dnd = shared.dnd.load(std::sync::atomic::Ordering::Relaxed);
       let (state, replies) = {
-        let mut state = shared.state.lock().unwrap();
-        std::sync::Arc::make_mut(&mut state).unread_count = 0;
-        let replies = shared.ui.lock().unwrap().clone();
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.unread_count > 0 {
+          std::sync::Arc::make_mut(&mut state).unread_count = 0;
+        }
+        let replies = shared.ui.lock().unwrap_or_else(|e| e.into_inner()).clone();
         (state.clone(), replies)
       };
       let history = &state.history;
@@ -335,18 +353,24 @@ fn render_notification_item<'a>(
 
   if let Some(reply_key) = reply_key {
     let input_size = config.sizing(&["menu", "text-status"]).font_size;
-    let input = text_input("Reply…", &reply)
+    let can_submit = !reply.trim().is_empty();
+    let mut input = text_input("Reply…", &reply)
       .size(input_size)
       .width(Length::Fill)
       .padding(6)
-      .on_input(move |value| NotifAction::SetReply(notif_id, value).message(id))
-      .on_submit(NotifAction::Reply(notif_id, reply_key.clone(), reply.clone()).message(id));
+      .on_input(move |value| NotifAction::SetReply(notif_id, value).message(id));
+    if can_submit {
+      input = input.on_submit(NotifAction::Reply(notif_id, reply_key.clone(), reply.clone()).message(id));
+    }
 
     let submit_icon: Element<'a, ItemMessage> = Icon::new("mail-send-symbolic")
       .size(12)
       .color(theme.subtext)
       .into();
     let submit_btn = clickable(submit_icon, move |_, _, _| {
+      if reply.trim().is_empty() {
+        return None;
+      }
       Some(NotifAction::Reply(notif_id, reply_key.clone(), reply.clone()).message(id))
     });
 

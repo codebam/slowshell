@@ -1,3 +1,11 @@
+use std::{
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
+  time::Duration,
+};
+
 use iced::{
   Element, Length,
   widget::{column, container},
@@ -6,6 +14,7 @@ use iced_exwlshell::reexport::IcedId;
 use slowshell_config::Config;
 use slowshell_core::{
   Store,
+  listeners::{FdHandle, ListenerAction},
   message::{EventFilter, ItemEffect, ItemMessage},
 };
 use slowshell_popups::PopupSettings;
@@ -14,13 +23,12 @@ use slowshell_widgets::{
   set_sample_processes,
 };
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 const TICK: &str = "component/system-mon.tick";
 
 #[derive(Default)]
 pub struct SystemMonRenderable {
   acquired: AtomicBool,
+  timer_fd: Arc<Mutex<Option<i32>>>,
 }
 
 impl Renderable for SystemMonRenderable {
@@ -36,12 +44,41 @@ impl Renderable for SystemMonRenderable {
     {
       set_sample_processes(store, true);
     }
+    if let Ok(mut timer) = self.timer_fd.lock()
+      && timer.is_none()
+      && let Some(handle) = store.borrow::<FdHandle>()
+      && let Ok(fd) = handle.set_named_interval(Duration::from_secs(1), TICK)
+    {
+      *timer = Some(fd);
+    }
     Box::new(())
   }
 
   fn close(&mut self, store: &mut Store) {
     if self.acquired.swap(false, Ordering::Relaxed) {
       set_sample_processes(store, false);
+    }
+    if let Ok(mut timer) = self.timer_fd.lock()
+      && let (Some(fd), Some(handle)) = (timer.take(), store.borrow::<FdHandle>())
+    {
+      handle.stop_timer(fd);
+    }
+  }
+
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    _store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Timer { name, .. } if &**name == TICK => Some(ItemEffect::Redraw),
+      ListenerAction::Named(name) if &**name == TICK => Some(ItemEffect::Redraw),
+      ListenerAction::Signal { name, fd } if &**name == TICK => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      _ => None,
     }
   }
 

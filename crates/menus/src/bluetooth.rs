@@ -11,6 +11,7 @@ use slowshell_commons::bluetooth::{
 use slowshell_config::Config;
 use slowshell_core::{
   Store,
+  listeners::ListenerAction,
   message::{EventFilter, ItemEffect, ItemMessage},
 };
 use slowshell_popups::PopupSettings;
@@ -25,6 +26,29 @@ impl Renderable for BluetoothRenderable {
 
   fn initialize(&self, _config: &Config, _store: &mut Store) -> Box<dyn std::any::Any + Send> {
     Box::new(())
+  }
+
+  fn close(&mut self, store: &mut Store) {
+    if let Some(shared) = store.borrow::<SharedBluetoothState>() {
+      let mut menu = shared.menu.lock().unwrap_or_else(|e| e.into_inner());
+      menu.confirming_remove = None;
+    }
+  }
+
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    _store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Signal { name, fd } if &**name == BT_CHANGED => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Named(name) if &**name == BT_CHANGED => Some(ItemEffect::Redraw),
+      _ => None,
+    }
   }
 
   fn view<'a>(
@@ -42,9 +66,13 @@ impl Renderable for BluetoothRenderable {
     if let Some(shared) = store.borrow::<SharedBluetoothState>() {
       let powered = shared.powered.load(Ordering::Relaxed);
       let discovering = shared.discovering.load(Ordering::Relaxed);
-      let inner = shared.state.lock().unwrap().clone();
+      let inner = shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
       let (confirming_remove, connecting_device) = {
-        let menu = shared.menu.lock().unwrap();
+        let menu = shared.menu.lock().unwrap_or_else(|e| e.into_inner());
         (
           menu.confirming_remove.clone(),
           menu.connecting_device.clone(),
@@ -473,8 +501,10 @@ fn render_device<'a>(
     move |_, _, _| {
       if connected {
         let _ = cmd_tx_connect.send(BluetoothCmd::Disconnect(addr_connect.clone()));
-      } else {
+      } else if paired {
         let _ = cmd_tx_connect.send(BluetoothCmd::Connect(addr_connect.clone()));
+      } else {
+        let _ = cmd_tx_connect.send(BluetoothCmd::Pair(addr_connect.clone()));
       }
       Some(ItemMessage::Effect(id, ItemEffect::Redraw))
     },
@@ -534,10 +564,10 @@ fn render_device<'a>(
       move |_, _, _| {
         if is_confirming {
           let _ = cmd_tx_remove.send(BluetoothCmd::Remove(addr_remove.clone()));
-          let mut menu = shared_menu.menu.lock().unwrap();
+          let mut menu = shared_menu.menu.lock().unwrap_or_else(|e| e.into_inner());
           menu.confirming_remove = None;
         } else {
-          let mut menu = shared_menu.menu.lock().unwrap();
+          let mut menu = shared_menu.menu.lock().unwrap_or_else(|e| e.into_inner());
           menu.confirming_remove = Some(addr_remove.clone());
         }
         Some(ItemMessage::Effect(id, ItemEffect::Redraw))
@@ -561,7 +591,7 @@ fn render_device<'a>(
         .into(),
       move |_, _, _| {
         let _ = cmd_tx_forget.send(BluetoothCmd::Remove(addr_forget.clone()));
-        let mut menu = shared_menu.menu.lock().unwrap();
+        let mut menu = shared_menu.menu.lock().unwrap_or_else(|e| e.into_inner());
         menu.confirming_remove = None;
         Some(ItemMessage::Effect(id, ItemEffect::Redraw))
       },
@@ -574,7 +604,7 @@ fn render_device<'a>(
         .size(11.0)
         .into(),
       move |_, _, _| {
-        let mut menu = shared_cancel.menu.lock().unwrap();
+        let mut menu = shared_cancel.menu.lock().unwrap_or_else(|e| e.into_inner());
         menu.confirming_remove = None;
         Some(ItemMessage::Effect(id, ItemEffect::Redraw))
       },

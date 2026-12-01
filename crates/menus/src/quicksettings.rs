@@ -155,6 +155,46 @@ impl Renderable for QuickSettingsRenderable {
       .unwrap_or_default()
   }
 
+  fn close(&mut self, _store: &mut Store) {
+    if let Ok(mut expanded) = self.expanded.lock() {
+      *expanded = None;
+    }
+    if let Ok(mut slots) = self.slots.lock() {
+      slots.clear();
+    }
+  }
+
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Signal { name, fd } => {
+        let subscribed = self
+          .events(store)
+          .iter()
+          .any(|f| matches!(f, EventFilter::Named(n) if n == name));
+        if subscribed {
+          slowshell_core::listeners::drain_fd(*fd);
+          Some(ItemEffect::Redraw)
+        } else {
+          None
+        }
+      }
+      ListenerAction::Named(name) => {
+        let subscribed = self
+          .events(store)
+          .iter()
+          .any(|f| matches!(f, EventFilter::Named(n) if n == name));
+        subscribed.then_some(ItemEffect::Redraw)
+      }
+      ListenerAction::UpdateCompositor(_) => Some(ItemEffect::Redraw),
+      _ => None,
+    }
+  }
+
   fn handle_message(&mut self, message: &ItemMessage) -> Option<ItemEffect> {
     handle_tile_expand(&self.expanded, &self.slots, message)
   }
@@ -218,7 +258,7 @@ pub fn render_user_header<'a>(config: &'a Config) -> Element<'a, ItemMessage> {
       .into()
   } else {
     Icon::new("avatar-default-symbolic")
-      .size(avatar_size as u16)
+      .size(avatar_size.max(1.0) as u16)
       .color(faded)
       .into()
   };
@@ -546,7 +586,11 @@ impl QuickSettingsProvider for NetworkProvider {
     };
 
     let enabled = shared.wifi_enabled.load(Ordering::Relaxed);
-    let inner = shared.state.lock().unwrap().clone();
+    let inner = shared
+      .state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
 
     let status = if !enabled {
       "Off".to_string()
@@ -585,7 +629,11 @@ impl QuickSettingsProvider for BluetoothProvider {
     };
 
     let powered = shared.powered.load(Ordering::Relaxed);
-    let inner = shared.state.lock().unwrap().clone();
+    let inner = shared
+      .state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
     let connected = inner.devices.iter().filter(|dev| dev.connected).count();
 
     let status = if !powered {
@@ -630,8 +678,16 @@ impl QuickSettingsProvider for SoundProvider {
     };
 
     let (volume, muted) = {
-      let state = shared.state.lock().unwrap();
-      (state.volume, state.muted)
+      let state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      let vol = if state.volume.is_finite() {
+        state.volume.clamp(0.0, 1.5)
+      } else {
+        0.0
+      };
+      (vol, state.muted)
     };
 
     let status = if muted {
@@ -656,8 +712,16 @@ impl QuickSettingsProvider for SoundProvider {
   ) -> Option<iced::Element<'a, slowshell_core::message::ItemMessage>> {
     let shared = store.borrow::<SharedAudioState>()?;
     let (volume, muted) = {
-      let state = shared.state.lock().unwrap();
-      (state.volume, state.muted)
+      let state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      let vol = if state.volume.is_finite() {
+        state.volume.clamp(0.0, 1.5)
+      } else {
+        0.0
+      };
+      (vol, state.muted)
     };
 
     Some(sl_slider(

@@ -56,6 +56,22 @@ impl Renderable for PowerBrightnessRenderable {
     vec![EventFilter::Named(POWER_CHANGED.into())]
   }
 
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    _store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Signal { name, fd } if &**name == POWER_CHANGED => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Some(ItemEffect::Redraw)
+      }
+      ListenerAction::Named(name) if &**name == POWER_CHANGED => Some(ItemEffect::Redraw),
+      _ => None,
+    }
+  }
+
   fn view<'a>(
     &self,
     config: &'a Config,
@@ -69,10 +85,11 @@ impl Renderable for PowerBrightnessRenderable {
     let mut children: Vec<Element<'a, ItemMessage>> = Vec::new();
 
     if let Some(shared) = store.borrow::<SharedPowerState>() {
-      let data_snapshot = {
-        let lock = shared.data.lock().unwrap();
-        lock.clone()
-      };
+      let data_snapshot = shared
+        .data
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
       children.push(render_battery_header(config, &data_snapshot, id));
 
@@ -298,7 +315,7 @@ fn render_brightness_slider<'a>(
   let handle_color = theme.text;
   let handle_border = theme.overlay;
 
-  let slider = slider(1..=100, pct, move |v| {
+  let slider = slider(1..=100, pct.clamp(1, 100), move |v| {
     PowerBrightnessAction::SetBrightness(v).message(id)
   })
   .step(1u8)

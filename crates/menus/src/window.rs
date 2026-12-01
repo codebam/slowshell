@@ -91,11 +91,13 @@ fn sample_process(sample: &mut Option<ProcSample>, pid: i32) {
   let now = Instant::now();
 
   let cpu = sample
-    .map(|previous| {
+    .and_then(|previous| {
       let elapsed = now.duration_since(previous.at).as_secs_f64();
+      if elapsed <= 0.0 {
+        return None;
+      }
       let delta = ticks.saturating_sub(previous.ticks) as f64;
-
-      (delta / ticks_per_second() / elapsed) as f32
+      Some((delta / ticks_per_second() / elapsed) as f32)
     })
     .unwrap_or(0.0);
 
@@ -103,7 +105,11 @@ fn sample_process(sample: &mut Option<ProcSample>, pid: i32) {
     ticks,
     at: now,
     memory,
-    cpu: cpu.clamp(0.0, 1.0),
+    cpu: if cpu.is_finite() {
+      cpu.clamp(0.0, 1.0)
+    } else {
+      0.0
+    },
   });
 }
 
@@ -126,7 +132,12 @@ fn format_memory(bytes: u64) -> String {
 }
 
 fn format_cpu(cpu: f32) -> String {
-  format!("{}%", (cpu.clamp(0.0, 1.0) * 100.0).round() as u32)
+  let clamped = if cpu.is_finite() {
+    cpu.clamp(0.0, 1.0)
+  } else {
+    0.0
+  };
+  format!("{}%", (clamped * 100.0).round() as u32)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,4 +545,18 @@ fn action_row<'a>(
   clickable(hover_row(config, classes, content), move |_, _, _| {
     Some(message.clone())
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn format_cpu_handles_non_finite_and_bounds() {
+    assert_eq!(format_cpu(f32::NAN), "0%");
+    assert_eq!(format_cpu(f32::INFINITY), "0%");
+    assert_eq!(format_cpu(-0.5), "0%");
+    assert_eq!(format_cpu(1.5), "100%");
+    assert_eq!(format_cpu(0.42), "42%");
+  }
 }

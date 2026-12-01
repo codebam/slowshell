@@ -61,8 +61,45 @@ impl Renderable for ShadeRenderable {
       CompositorEvent::WINDOWS | CompositorEvent::FOCUS,
     ));
     events.push(EventFilter::Named("compositor.focus".into()));
-    events.push(EventFilter::Tick);
     events
+  }
+
+  fn close(&mut self, _store: &mut Store) {
+    if let Ok(mut expanded) = self.expanded.lock() {
+      *expanded = None;
+    }
+    if let Ok(mut slots) = self.slots.lock() {
+      slots.clear();
+    }
+  }
+
+  fn on_event(
+    &mut self,
+    _config: &Config,
+    store: &mut Store,
+    event: &ListenerAction,
+  ) -> Option<ItemEffect> {
+    match event {
+      ListenerAction::Signal { name, fd } => {
+        let subscribed = self.events(store).iter().any(|f| {
+          matches!(f, EventFilter::Named(n) if n == name)
+        });
+        if subscribed {
+          slowshell_core::listeners::drain_fd(*fd);
+          Some(ItemEffect::Redraw)
+        } else {
+          None
+        }
+      }
+      ListenerAction::Named(name) => {
+        let subscribed = self.events(store).iter().any(|f| {
+          matches!(f, EventFilter::Named(n) if n == name)
+        });
+        subscribed.then_some(ItemEffect::Redraw)
+      }
+      ListenerAction::UpdateCompositor(_) => Some(ItemEffect::Redraw),
+      _ => None,
+    }
   }
 
   fn handle_message(&mut self, message: &ItemMessage) -> Option<ItemEffect> {
@@ -175,14 +212,18 @@ impl Renderable for ShadeRenderable {
 
     let animated = SlideIn::from_edge(main_container, icss::widgets::animation::Edge::Top, 40.0);
 
-    SizedPopup::new(animated)
+    let mut popup = SizedPopup::new(animated)
       .with_width(width)
       .with_backdrop(Backdrop::transparent().with_close_on_click(true))
       .with_position(data.position.0.get(store), data.position.1.get(store))
       .with_panel_edge(data.panel_edge)
-      // .with_panel_insets(store, data.monitor.as_deref())
-      .with_on_close(ItemMessage::Effect(id, ItemEffect::Hide))
-      .into()
+      .with_on_close(ItemMessage::Effect(id, ItemEffect::Hide));
+
+    if data.insets {
+      popup = popup.with_panel_insets(store, data.monitor.as_deref());
+    }
+
+    popup.into()
   }
 }
 
@@ -353,8 +394,10 @@ fn render_active_window_card<'a>(
   };
 
   let (app_name, title, class) = if let Some(win) = &active_window {
-    let name = if let Some(entries) = store.borrow::<DesktopEntries>() {
-      entries.resolve_name(&win.class).to_string()
+    let name = if let Some(entries) = store.borrow::<DesktopEntries>()
+      && let Some(resolved) = Some(entries.resolve_name(&win.class).to_string()).filter(|n| !n.is_empty())
+    {
+      resolved
     } else if !win.class.is_empty() {
       win.class.clone()
     } else {
@@ -422,9 +465,13 @@ fn render_sysmon_card<'a>(
 ) -> Element<'a, ItemMessage> {
   let palette = config.palette();
   let sys = system_shared();
-  let snapshot = sys.snapshot.lock().unwrap();
+  let snapshot = sys.snapshot.lock().unwrap_or_else(|e| e.into_inner());
 
-  let cpu_pct = snapshot.cpu_usage.clamp(0.0, 100.0).round() as u32;
+  let cpu_pct = if snapshot.cpu_usage.is_finite() {
+    snapshot.cpu_usage.clamp(0.0, 100.0).round() as u32
+  } else {
+    0
+  };
   let mem_used_gb = (snapshot.mem_used as f32) / (1024.0 * 1024.0 * 1024.0);
   let mem_total_gb = (snapshot.mem_total as f32) / (1024.0 * 1024.0 * 1024.0);
 

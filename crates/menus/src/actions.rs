@@ -92,26 +92,26 @@ impl PowerAction {
   }
 
   fn execute(self) {
-    match self {
+    let mut cmd = match self {
       PowerAction::Lock => {
-        let _ = std::process::Command::new("loginctl")
-          .arg("lock-session")
-          .spawn();
+        let mut c = std::process::Command::new("loginctl");
+        c.arg("lock-session");
+        Some(c)
       }
       PowerAction::Suspend => {
-        let _ = std::process::Command::new("systemctl")
-          .arg("suspend")
-          .spawn();
+        let mut c = std::process::Command::new("systemctl");
+        c.arg("suspend");
+        Some(c)
       }
       PowerAction::Reboot => {
-        let _ = std::process::Command::new("systemctl")
-          .arg("reboot")
-          .spawn();
+        let mut c = std::process::Command::new("systemctl");
+        c.arg("reboot");
+        Some(c)
       }
       PowerAction::Shutdown => {
-        let _ = std::process::Command::new("systemctl")
-          .arg("poweroff")
-          .spawn();
+        let mut c = std::process::Command::new("systemctl");
+        c.arg("poweroff");
+        Some(c)
       }
       PowerAction::Logout => {
         let user = std::env::var("USER")
@@ -122,12 +122,26 @@ impl PowerAction {
               .map(|h| h.rsplit('/').next().unwrap_or_default().to_string())
           })
           .unwrap_or_default();
-        if !user.is_empty() {
-          let _ = std::process::Command::new("loginctl")
-            .arg("terminate-user")
-            .arg(user)
-            .spawn();
+        if user.is_empty() {
+          None
+        } else {
+          let mut c = std::process::Command::new("loginctl");
+          c.arg("terminate-user").arg(user);
+          Some(c)
         }
+      }
+    };
+
+    if let Some(ref mut command) = cmd {
+      if let Ok(mut child) = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+      {
+        std::thread::spawn(move || {
+          let _ = child.wait();
+        });
       }
     }
   }
@@ -226,6 +240,12 @@ impl ActionsRenderable {
 }
 
 impl Renderable for ActionsRenderable {
+  fn close(&mut self, _store: &mut Store) {
+    if let Ok(mut pending) = self.action.lock() {
+      *pending = None;
+    }
+  }
+
   fn handle_message(&mut self, message: &ItemMessage) -> Option<ItemEffect> {
     match message {
       ItemMessage::Effect(_, effect) => match effect {
@@ -282,7 +302,7 @@ impl Renderable for ActionsRenderable {
 
         column![confirm_widget].width(Length::Fixed(280.0)).into()
       } else {
-        let title = "Power options";
+        let title = config.text("Power options", &["menu", "text-header"]);
 
         let items = vec![
           self.power_row(
