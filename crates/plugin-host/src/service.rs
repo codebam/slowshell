@@ -9,6 +9,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use slowshell_commons::notifications::SharedNotificationState;
 use slowshell_config::Config;
 use slowshell_core::{
   ActionDispatcher, Store,
@@ -17,7 +18,10 @@ use slowshell_core::{
 };
 use slowshell_plugin_abi::{Context, RString, ServiceContext, ServiceFactoryBox, ServiceObjectBox};
 
-use crate::state::{PluginScope, ScopedConfig, record_plugin_error, store_scope_mut};
+use crate::state::{
+  PluginScope, ScopedConfig, ScopedNotifications, current_notifications, notifications_scope,
+  record_plugin_error, store_scope_mut,
+};
 
 pub(crate) const BUILTINS: &[&str] = &[
   "network",
@@ -60,7 +64,6 @@ struct ThreadState {
   wake: Option<OwnedFd>,
   rx: std::sync::mpsc::Receiver<String>,
   dispatcher: Option<ActionDispatcher>,
-  #[allow(dead_code)]
   builders: Option<Arc<PayloadBuilderRegistry>>,
 }
 
@@ -68,9 +71,62 @@ thread_local! {
   static CURRENT: RefCell<Option<ThreadState>> = const { RefCell::new(None) };
 }
 
+struct ServiceExitGuard {
+  name: String,
+  stop: Arc<AtomicBool>,
+  exited: Arc<AtomicBool>,
+}
+
+impl Drop for ServiceExitGuard {
+  fn drop(&mut self) {
+    CURRENT.with(|cell| {
+      *cell.borrow_mut() = None;
+    });
+
+    let mut map = running().lock().unwrap();
+    if map
+      .get(&self.name)
+      .is_some_and(|entry| Arc::ptr_eq(&entry.stop, &self.stop))
+    {
+      map.remove(&self.name);
+    }
+    drop(map);
+    self.exited.store(true, Ordering::SeqCst);
+  }
+}
+
+struct StartupGuard<'a> {
+  name: &'a str,
+  stop: Arc<AtomicBool>,
+  exited: Arc<AtomicBool>,
+  armed: bool,
+}
+
+impl Drop for StartupGuard<'_> {
+  fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
+
+    let mut map = running().lock().unwrap();
+    if map
+      .get(self.name)
+      .is_some_and(|entry| Arc::ptr_eq(&entry.stop, &self.stop))
+    {
+      map.remove(self.name);
+    }
+    drop(map);
+    self.exited.store(true, Ordering::SeqCst);
+  }
+}
+
 pub(crate) fn register(plugin_id: &str, name: String, factory: ServiceFactoryBox, autostart: bool) {
   if name.is_empty() {
     record_plugin_error(plugin_id, 2, "service name must not be empty");
+    return;
+  }
+  if name.contains('\0') {
+    record_plugin_error(plugin_id, 2, "service name must not contain NUL bytes");
     return;
   }
   if BUILTINS.contains(&name.as_str()) {
@@ -107,17 +163,15 @@ pub(crate) fn register(plugin_id: &str, name: String, factory: ServiceFactoryBox
   });
 }
 
+pub fn start_with_store(store: &mut Store, name: &str) -> bool {
+  let _store_scope = store_scope_mut(store);
+  let _notifications_scope = notifications_scope(store);
+  start(name)
+}
+
 pub fn start(name: &str) -> bool {
   if start_builtin(name) {
     return true;
-  }
-
-  if is_running(name) {
-    return true;
-  }
-
-  if !await_exit(name, EXIT_GRACE) {
-    return false;
   }
 
   let (plugin_id, factory) = {
@@ -128,11 +182,46 @@ pub fn start(name: &str) -> bool {
     }
   };
 
+  let existing_stopping = {
+    let map = running().lock().unwrap();
+    match map.get(name) {
+      Some(entry) if !entry.stop.load(Ordering::SeqCst) => return true,
+      Some(_) => true,
+      None => false,
+    }
+  };
+
+  if existing_stopping && !await_exit(name, EXIT_GRACE) {
+    return false;
+  }
+
   let stop = Arc::new(AtomicBool::new(false));
   let exited = Arc::new(AtomicBool::new(false));
   let (tx, rx) = std::sync::mpsc::channel::<String>();
 
-  let (wake, dispatcher, builders) = {
+  {
+    let mut map = running().lock().unwrap();
+    if let Some(entry) = map.get(name) {
+      return !entry.stop.load(Ordering::SeqCst);
+    }
+    map.insert(
+      name.to_owned(),
+      Running {
+        stop: stop.clone(),
+        tx,
+        exited: exited.clone(),
+      },
+    );
+  }
+
+  let mut startup_guard = StartupGuard {
+    name,
+    stop: stop.clone(),
+    exited: exited.clone(),
+    armed: true,
+  };
+
+  let (dispatcher, builders, notifications) = {
     let store = crate::state::current_store();
     let dispatcher = store
       .and_then(|store| store.borrow::<ActionDispatcher>())
@@ -140,7 +229,10 @@ pub fn start(name: &str) -> bool {
     let builders = store
       .and_then(|store| store.borrow::<Arc<PayloadBuilderRegistry>>())
       .cloned();
-    (watch_wake(name, store), dispatcher, builders)
+    let notifications = store
+      .and_then(|store| store.borrow::<SharedNotificationState>().cloned())
+      .or_else(current_notifications);
+    (dispatcher, builders, notifications)
   };
 
   let mut inner: ServiceObjectBox = {
@@ -149,24 +241,23 @@ pub fn start(name: &str) -> bool {
     factory.create(&ctx)
   };
 
-  running().lock().unwrap().insert(
-    name.to_owned(),
-    Running {
-      stop: stop.clone(),
-      tx,
-      exited: exited.clone(),
-    },
-  );
+  let wake = watch_wake(name, crate::state::current_store());
 
   let thread_name = name.to_owned();
   let thread_stop = stop.clone();
   let spawn = std::thread::Builder::new()
     .name(format!("slowshell-service-{name}"))
     .spawn(move || {
+      let _exit_guard = ServiceExitGuard {
+        name: thread_name,
+        stop: thread_stop.clone(),
+        exited,
+      };
       let _scope = PluginScope::enter(&plugin_id);
+      let _notifications_scope = ScopedNotifications::current(notifications);
       CURRENT.with(|cell| {
         *cell.borrow_mut() = Some(ThreadState {
-          stop: thread_stop.clone(),
+          stop: thread_stop,
           wake,
           rx,
           dispatcher,
@@ -176,33 +267,13 @@ pub fn start(name: &str) -> bool {
 
       let ctx = ServiceContext::new(crate::host::host());
       inner.run(&ctx);
-
-      CURRENT.with(|cell| {
-        *cell.borrow_mut() = None;
-      });
-
-      let mut map = running().lock().unwrap();
-      if map
-        .get(&thread_name)
-        .is_some_and(|entry| Arc::ptr_eq(&entry.stop, &thread_stop))
-      {
-        map.remove(&thread_name);
-      }
-      drop(map);
-      exited.store(true, Ordering::SeqCst);
     });
 
   if spawn.is_err() {
-    let mut map = running().lock().unwrap();
-    if map
-      .get(name)
-      .is_some_and(|entry| Arc::ptr_eq(&entry.stop, &stop))
-    {
-      map.remove(name);
-    }
     return false;
   }
 
+  startup_guard.armed = false;
   true
 }
 
@@ -232,14 +303,10 @@ fn await_exit(name: &str, timeout: Duration) -> bool {
 }
 
 fn watch_wake(name: &str, store: Option<&Store>) -> Option<OwnedFd> {
-  use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
-    sys::epoll::EpollFlags,
-  };
+  use nix::{fcntl::OFlag, sys::epoll::EpollFlags};
 
   let handle = store?.borrow::<FdHandle>()?;
-  let (read_fd, write_fd) = nix::unistd::pipe().ok()?;
-  fcntl(&read_fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
+  let (read_fd, write_fd) = nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).ok()?;
 
   let raw = read_fd.as_raw_fd();
   handle.watch_with_flags(
@@ -255,7 +322,12 @@ fn watch_wake(name: &str, store: Option<&Store>) -> Option<OwnedFd> {
 }
 
 pub(crate) fn is_running(name: &str) -> bool {
-  if running().lock().unwrap().contains_key(name) {
+  if running()
+    .lock()
+    .unwrap()
+    .get(name)
+    .is_some_and(|entry| !entry.stop.load(Ordering::SeqCst))
+  {
     return true;
   }
   builtin_running(name)
@@ -300,16 +372,20 @@ pub(crate) fn sleep(millis: u64) -> bool {
       return false;
     };
 
-    let deadline = Instant::now() + Duration::from_millis(millis);
+    let deadline = Instant::now().checked_add(Duration::from_millis(millis));
     loop {
       if state.stop.load(Ordering::Relaxed) {
         return false;
       }
-      let now = Instant::now();
-      if now >= deadline {
-        return true;
+      if let Some(deadline) = deadline {
+        let now = Instant::now();
+        if now >= deadline {
+          return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+      } else {
+        std::thread::sleep(Duration::from_millis(50));
       }
-      std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
     }
   })
 }
@@ -344,7 +420,6 @@ pub(crate) fn current_dispatcher() -> Option<ActionDispatcher> {
   })
 }
 
-#[allow(dead_code)]
 pub(crate) fn current_builders() -> Option<Arc<PayloadBuilderRegistry>> {
   CURRENT.with(|cell| {
     cell
@@ -356,6 +431,7 @@ pub(crate) fn current_builders() -> Option<Arc<PayloadBuilderRegistry>> {
 
 pub(crate) fn start_autostart(config: &Config, store: &mut Store) {
   let _config_scope = ScopedConfig::current(config);
+  let _notifications_scope = notifications_scope(store);
   let _store_scope = store_scope_mut(store);
 
   let names: Vec<String> = entries()
@@ -433,8 +509,8 @@ fn builtin_running(name: &str) -> bool {
 pub struct PluginNotchServiceStarter(pub RString, pub RString);
 
 impl slowshell_commons::notch::NotchServiceStarter for PluginNotchServiceStarter {
-  fn start(&mut self, _store: &mut Store) {
-    crate::service::start(&self.1);
+  fn start(&mut self, store: &mut Store) {
+    crate::service::start_with_store(store, &self.1);
   }
 
   fn stop(&self, _store: &Store) {
@@ -516,5 +592,99 @@ mod tests {
   fn unknown_names_do_not_start() {
     assert!(!start("test/missing"));
     assert!(!is_running("test/missing"));
+  }
+
+  #[test]
+  fn rejects_nul_in_name() {
+    register(
+      "test-plugin",
+      "test/bad\0name".to_owned(),
+      service_factory::<Svc>(),
+      false,
+    );
+    assert!(!entries().lock().unwrap().contains_key("test/bad\0name"));
+  }
+
+  #[test]
+  fn restart_after_stop() {
+    register(
+      "test-plugin",
+      "test/restart".to_owned(),
+      service_factory::<Svc>(),
+      false,
+    );
+
+    assert!(start("test/restart"));
+    assert!(is_running("test/restart"));
+    assert!(stop("test/restart"));
+    assert!(!is_running("test/restart"));
+    assert!(start("test/restart"));
+    assert!(is_running("test/restart"));
+    assert!(stop("test/restart"));
+    assert!(await_exit("test/restart", Duration::from_secs(2)));
+  }
+
+  #[test]
+  fn exit_guard_cleans_up_on_panic() {
+    let name = "test/exit-guard".to_owned();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+    running().lock().unwrap().insert(
+      name.clone(),
+      Running {
+        stop: stop_flag.clone(),
+        tx,
+        exited: exited.clone(),
+      },
+    );
+
+    let name_cloned = name.clone();
+    let stop_cloned = stop_flag.clone();
+    let exited_cloned = exited.clone();
+    let res = std::panic::catch_unwind(move || {
+      let _guard = ServiceExitGuard {
+        name: name_cloned,
+        stop: stop_cloned.clone(),
+        exited: exited_cloned,
+      };
+      CURRENT.with(|cell| {
+        *cell.borrow_mut() = Some(ThreadState {
+          stop: stop_cloned,
+          wake: None,
+          rx,
+          dispatcher: None,
+          builders: None,
+        });
+      });
+      panic!("simulated service crash");
+    });
+
+    assert!(res.is_err());
+    assert!(exited.load(Ordering::SeqCst));
+    assert!(!running().lock().unwrap().contains_key(&name));
+    assert!(CURRENT.with(|cell| cell.borrow().is_none()));
+  }
+
+  #[test]
+  fn sleep_overflow_does_not_panic() {
+    let stop_flag = Arc::new(AtomicBool::new(true));
+    let (_tx, rx) = std::sync::mpsc::channel::<String>();
+    CURRENT.with(|cell| {
+      *cell.borrow_mut() = Some(ThreadState {
+        stop: stop_flag,
+        wake: None,
+        rx,
+        dispatcher: None,
+        builders: None,
+      });
+    });
+
+    let exited = sleep(u64::MAX);
+    CURRENT.with(|cell| {
+      *cell.borrow_mut() = None;
+    });
+    assert!(!exited);
   }
 }

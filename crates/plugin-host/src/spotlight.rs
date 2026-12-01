@@ -6,16 +6,18 @@ use slowshell_plugin_abi::SpotlightObjectBox;
 use std::sync::Arc;
 
 #[cfg(feature = "spotlight")]
-use slowshell_core::Store;
+use slowshell_commons::notifications::SharedNotificationState;
 #[cfg(feature = "spotlight")]
-use slowshell_plugin_abi::{Context, ROption, RStr, RString, display_style};
+use slowshell_core::{ActionDispatcher, Store, types::PayloadBuilderRegistry};
+#[cfg(feature = "spotlight")]
+use slowshell_plugin_abi::{Context, ROption, RStr, RString};
 #[cfg(feature = "spotlight")]
 use slowshell_spotlight::{DisplayStyle, SpotlightAction, SpotlightActionDef, SpotlightItem};
 
 #[cfg(feature = "spotlight")]
 use crate::{
   host::host,
-  state::{PluginScope, notifications_scope, store_scope},
+  state::{PluginScope, ScopedDispatch, ScopedNotifications, notifications_scope, store_scope},
 };
 
 pub(crate) struct SpotlightEntry {
@@ -31,22 +33,21 @@ pub(crate) fn spotlights() -> &'static Mutex<Vec<SpotlightEntry>> {
 
 #[cfg(feature = "spotlight")]
 pub(crate) fn display_styles(bits: u32) -> &'static [DisplayStyle] {
-  let mut styles = Vec::new();
-
-  if bits & display_style::LIST != 0 {
-    styles.push(DisplayStyle::List);
+  use slowshell_plugin_abi::display_style::{GRID, IMAGE_LIST, LIST};
+  const ALL: u32 = LIST | GRID | IMAGE_LIST;
+  match bits & ALL {
+    x if x == GRID => &[DisplayStyle::Grid],
+    x if x == LIST | GRID => &[DisplayStyle::List, DisplayStyle::Grid],
+    x if x == IMAGE_LIST => &[DisplayStyle::ImageList],
+    x if x == LIST | IMAGE_LIST => &[DisplayStyle::List, DisplayStyle::ImageList],
+    x if x == GRID | IMAGE_LIST => &[DisplayStyle::Grid, DisplayStyle::ImageList],
+    x if x == LIST | GRID | IMAGE_LIST => &[
+      DisplayStyle::List,
+      DisplayStyle::Grid,
+      DisplayStyle::ImageList,
+    ],
+    _ => &[DisplayStyle::List],
   }
-  if bits & display_style::GRID != 0 {
-    styles.push(DisplayStyle::Grid);
-  }
-  if bits & display_style::IMAGE_LIST != 0 {
-    styles.push(DisplayStyle::ImageList);
-  }
-  if styles.is_empty() {
-    styles.push(DisplayStyle::List);
-  }
-
-  Box::leak(styles.into_boxed_slice())
 }
 
 #[cfg(feature = "spotlight")]
@@ -59,6 +60,10 @@ pub(crate) fn generate(entry_index: usize, query: &str, store: &Store) -> Vec<Sp
   let _plugin_scope = PluginScope::enter(&entry.plugin_id);
   let _notifications_scope = notifications_scope(store);
   let _store_scope = store_scope(store);
+
+  let dispatcher = store.borrow::<ActionDispatcher>().cloned();
+  let builders = store.borrow::<Arc<PayloadBuilderRegistry>>().cloned();
+  let notifications = store.borrow::<SharedNotificationState>().cloned();
 
   let ctx = Context::new(host());
   let results = entry.inner.generate(&ctx, RStr::from_str(query));
@@ -80,7 +85,18 @@ pub(crate) fn generate(entry_index: usize, query: &str, store: &Store) -> Vec<Sp
         Some(item.tags.iter().map(|tag| tag.to_string()).collect())
       };
 
-      let action = SpotlightAction::Custom(Arc::new(move || activate(entry_index, item_index)));
+      let dispatcher = dispatcher.clone();
+      let builders = builders.clone();
+      let notifications = notifications.clone();
+      let action = SpotlightAction::Custom(Arc::new(move || {
+        activate(
+          entry_index,
+          item_index,
+          dispatcher.clone(),
+          builders.clone(),
+          notifications.clone(),
+        )
+      }));
 
       SpotlightItem {
         image,
@@ -118,13 +134,21 @@ pub(crate) fn make_trigger_fn(entry_index: usize) -> impl Fn(&str) -> bool + Sen
 }
 
 #[cfg(feature = "spotlight")]
-fn activate(entry_index: usize, item_index: usize) {
+fn activate(
+  entry_index: usize,
+  item_index: usize,
+  dispatcher: Option<ActionDispatcher>,
+  builders: Option<Arc<PayloadBuilderRegistry>>,
+  notifications: Option<SharedNotificationState>,
+) {
   let mut spotlights = spotlights().lock().unwrap();
   let Some(entry) = spotlights.get_mut(entry_index) else {
     return;
   };
 
   let _plugin_scope = PluginScope::enter(&entry.plugin_id);
+  let _dispatch_scope = ScopedDispatch::current(dispatcher, builders);
+  let _notifications_scope = ScopedNotifications::current(notifications);
   let ctx = Context::new(host());
   entry.inner.activate(&ctx, item_index);
 }

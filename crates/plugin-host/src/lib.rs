@@ -6,7 +6,7 @@ mod services;
 mod state;
 mod store;
 
-pub use service::start as start_service;
+pub use service::start_with_store as start_service;
 
 mod compositor;
 mod desktop;
@@ -588,14 +588,21 @@ fn plugin_dirs() -> Vec<PathBuf> {
   }
 
   let data_home = std::env::var_os("XDG_DATA_HOME")
+    .filter(|value| !value.is_empty())
     .map(PathBuf::from)
-    .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    .or_else(|| {
+      std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share"))
+    });
   if let Some(data_home) = data_home {
     dirs.push(data_home.join("slowshell/plugins"));
   }
 
-  let data_dirs =
-    std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+  let data_dirs = std::env::var("XDG_DATA_DIRS")
+    .ok()
+    .filter(|value| !value.is_empty())
+    .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
   dirs.extend(
     data_dirs
       .split(':')
@@ -611,6 +618,7 @@ fn plugin_dirs() -> Vec<PathBuf> {
 }
 
 fn drain_pending(registry: &mut GlobalRegistry, plugin_id: &str) {
+  let _scope = PluginScope::enter(plugin_id);
   let pending = state::PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
 
   for item in pending {
@@ -1022,10 +1030,12 @@ impl PluginForegroundService {
 impl slowshell_services::ForegroundService for PluginForegroundService {
   fn update(
     &mut self,
-    _store: &mut slowshell_core::Store,
+    store: &mut slowshell_core::Store,
     action: &slowshell_core::listeners::ListenerAction,
   ) -> bool {
     let _scope = crate::state::PluginScope::enter(&self.plugin_id);
+    let _notifications_scope = crate::state::notifications_scope(store);
+    let _store_scope = crate::state::store_scope_mut(store);
     let event = crate::events::event_from_action(action);
     let ctx = slowshell_plugin_abi::Context::new(crate::host::host());
     self.inner.lock().unwrap().update(&ctx, &event)

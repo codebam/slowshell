@@ -461,12 +461,12 @@ pub(crate) fn current_store_mut() -> Option<*mut Store> {
     })
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "spotlight"), allow(dead_code))]
 pub(crate) struct ScopedDispatch {
   previous: Option<DispatchEntry>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "spotlight"), allow(dead_code))]
 impl ScopedDispatch {
   pub(crate) fn current(
     dispatcher: Option<ActionDispatcher>,

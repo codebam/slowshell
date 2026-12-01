@@ -247,10 +247,10 @@ impl App {
 
     if let Some(svc_config) = config.typed::<slowshell_config::ServicesConfig>() {
       for svc in &svc_config.services {
-        let started = slowshell_services::start_background(&mut store, svc);
+        let _started = slowshell_services::start_background(&mut store, svc);
         #[cfg(feature = "plugins")]
-        if !started {
-          slowshell_plugin_host::start_service(svc);
+        if !_started {
+          slowshell_plugin_host::start_service(&mut store, svc);
         }
       }
     }
@@ -390,6 +390,12 @@ impl App {
         slowshell_core::listeners::ListenerAction::UpdateCompositor(changed)
       }
       other => {
+        if let slowshell_core::listeners::ListenerAction::Signal { name, fd } = &other
+          && name.starts_with("service/")
+        {
+          slowshell_core::listeners::drain_fd(*fd);
+        }
+
         if let slowshell_core::listeners::ListenerAction::Named(name)
         | slowshell_core::listeners::ListenerAction::Signal { name, .. }
         | slowshell_core::listeners::ListenerAction::Timer { name, .. }
