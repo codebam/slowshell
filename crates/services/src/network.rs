@@ -86,7 +86,7 @@ type Sources = futures_util::stream::SelectAll<SourceStream>;
 
 #[derive(Debug)]
 enum Source {
-  RootSignal(&'static str, zbus::Message),
+  RootSignal(&'static str),
   ApSignal {
     dev_path: String,
     name: &'static str,
@@ -108,7 +108,7 @@ impl SourceRegistry {
     let root = zbus::Proxy::new_owned(conn.clone(), DEST, NM_PATH, NM_IFACE).await?;
     for name in ["DeviceAdded", "DeviceRemoved"] {
       let stream = root.receive_signal(name).await?;
-      all.push(Box::pin(stream.map(move |m| Source::RootSignal(name, m))));
+      all.push(Box::pin(stream.map(move |_| Source::RootSignal(name))));
     }
 
     let root_props = zbus::Proxy::new_owned(conn.clone(), DEST, NM_PATH, PROPS_IFACE).await?;
@@ -277,7 +277,7 @@ async fn handle_event(
   source: &Source,
 ) -> zbus::Result<()> {
   match source {
-    Source::RootSignal("DeviceAdded", _) | Source::RootSignal("DeviceRemoved", _) => {
+    Source::RootSignal("DeviceAdded" | "DeviceRemoved") => {
       refresh_devices(conn, devices, aps, ap_owners, shared, notify).await?;
     }
     Source::ApSignal {
@@ -311,7 +311,7 @@ async fn handle_event(
         publish(shared, devices, aps, notify);
       }
     }
-    Source::RootSignal(_, _) | Source::ApSignal { .. } => {}
+    Source::RootSignal(_) | Source::ApSignal { .. } => {}
     Source::RootProps => {
       refresh_radio(conn, shared, notify).await?;
     }
