@@ -97,10 +97,13 @@ impl Component for Window {
       let name = if let Some(name) = store
         .borrow::<DesktopEntries>()
         .map(|d| d.resolve_name(&class))
+        .filter(|name| !name.is_empty())
       {
         name.to_string()
-      } else {
+      } else if !class.is_empty() {
         class
+      } else {
+        "Desktop".to_string()
       };
 
       content = content.push(clipped(
@@ -109,7 +112,7 @@ impl Component for Window {
       ));
     }
 
-    if show_title {
+    if show_title && !title.is_empty() {
       if show_name {
         content = content.push(
           separator()

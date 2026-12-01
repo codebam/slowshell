@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use iced::{
   Alignment, Element, Event, mouse,
@@ -16,13 +16,15 @@ use slowshell_services::util::drain_signal_fd;
 use slowshell_widgets::{EventWrapper, Icon};
 
 use crate::{
-  Component, ComponentContext, ComponentOptions, MenuConfig, popup_open_action, spaced_component,
+  Component, ComponentContext, ComponentOptions, MenuConfig, ScrollAccumulator, popup_open_action,
+  spaced_component,
 };
 
 pub struct Power {
   shared: SharedPowerState,
   last_revision: u64,
   shared_in_store: bool,
+  scroll: Arc<ScrollAccumulator>,
 }
 
 impl Power {
@@ -31,6 +33,7 @@ impl Power {
       shared: slowshell_services::power::shared(),
       last_revision: 0,
       shared_in_store: false,
+      scroll: Arc::new(ScrollAccumulator::default()),
     }
   }
 
@@ -39,6 +42,7 @@ impl Power {
       shared,
       last_revision: 0,
       shared_in_store: false,
+      scroll: Arc::new(ScrollAccumulator::default()),
     }
   }
 }
@@ -148,7 +152,11 @@ impl Component for Power {
       (None, None) => (true, true),
     };
 
-    let data = self.shared.data.lock().unwrap();
+    let data = self
+      .shared
+      .data
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
 
     let mut row_items = Vec::new();
 
@@ -201,6 +209,7 @@ impl Component for Power {
 
     let menu_suppressed = ctx.menu_suppressed;
     let monitor = ctx.monitor.to_ustr();
+    let scroll = Arc::clone(&self.scroll);
 
     let action =
       move |event: &Event, layout: iced::advanced::layout::Layout<'_>, cursor: mouse::Cursor| {
@@ -208,14 +217,13 @@ impl Component for Power {
           return None;
         }
 
-        // TODO: Fix brightness scroll and slider
         match event {
           Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-            let y = match delta {
-              mouse::ScrollDelta::Lines { y, .. } => *y,
-              mouse::ScrollDelta::Pixels { y, .. } => *y / 20.0,
-            };
-            let step: i32 = if y > 0.0 { 5 } else { -5 };
+            let steps = scroll.push(*delta, 20.0);
+            if steps == 0 {
+              return None;
+            }
+            let step = (steps * 5).clamp(-25, 25);
             Some(ItemMessage::Action(ListenerAction::Payload {
               name: "power.step_brightness".to_ustr(),
               payload: Some(PayloadBox::new(step)),

@@ -7,9 +7,12 @@ pub use config::{
 };
 pub use render::render_circular_gauge;
 
-use std::sync::{
-  Arc, Mutex,
-  atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+  collections::HashSet,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
 };
 
 use iced::{
@@ -35,9 +38,9 @@ use slowshell_commons::audio::SharedAudioState;
 use slowshell_config::Config;
 use slowshell_core::{
   Store,
-  listeners::{CompositorEvent, ListenerAction},
+  listeners::{CompositorEvent, FdHandle, ListenerAction},
   message::{EventFilter, ItemEffect, ItemMessage},
-  types::{PayloadBox, ToUstr},
+  types::{PayloadBox, ToUstr, Ustr},
 };
 #[cfg(feature = "notifications")]
 use slowshell_services::notifications::ensure as ensure_notifications;
@@ -57,12 +60,16 @@ use self::render::{
   render_nowplaying, render_system, render_tray, render_window, render_workspaces_dots,
 };
 
+const NOTCH_TICK: &str = "component/notch.tick";
 const NOTCH_PASSIVE_DISMISS: &str = "component/notch.passive_dismiss";
 const PASSIVE_DURATION: std::time::Duration = std::time::Duration::from_millis(2500);
 
 pub struct Notch {
-  hovered: Arc<AtomicBool>,
+  hovered: Arc<Mutex<HashSet<Ustr>>>,
   tray_bounds: Arc<Mutex<Option<iced::Rectangle>>>,
+  tick_timer_fd: Option<i32>,
+  passive_timer_fd: Mutex<Option<i32>>,
+  started_services: Vec<String>,
   #[cfg(feature = "tray")]
   last_tray_revision: u64,
   last_notif_revision: AtomicU64,
@@ -85,8 +92,11 @@ impl Default for Notch {
 impl Notch {
   pub fn new() -> Self {
     Self {
-      hovered: Arc::new(AtomicBool::new(false)),
+      hovered: Arc::new(Mutex::new(HashSet::new())),
       tray_bounds: Arc::new(Mutex::new(None)),
+      tick_timer_fd: None,
+      passive_timer_fd: Mutex::new(None),
+      started_services: Vec::new(),
       #[cfg(feature = "tray")]
       last_tray_revision: 0,
       last_notif_revision: AtomicU64::new(0),
@@ -98,6 +108,22 @@ impl Notch {
       last_brightness: Arc::new(Mutex::new(None)),
       #[cfg(feature = "power")]
       brightness_passive_until: Arc::new(Mutex::new(None)),
+    }
+  }
+
+  fn arm_passive_timer(&self, store: &Store) {
+    let Some(handle) = store.borrow::<FdHandle>() else {
+      return;
+    };
+    let mut timer = self
+      .passive_timer_fd
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    if let Some(old_fd) = timer.take() {
+      handle.stop_timer(old_fd);
+    }
+    if let Ok(fd) = handle.set_named_timer(PASSIVE_DURATION, NOTCH_PASSIVE_DISMISS) {
+      *timer = Some(fd);
     }
   }
 
@@ -135,7 +161,10 @@ impl Notch {
     };
     let cur_vol = state.volume;
     let cur_muted = state.muted;
-    let mut last_guard = self.last_audio_state.lock().unwrap();
+    let mut last_guard = self
+      .last_audio_state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
     let changed = match *last_guard {
       Some((old_vol, old_muted)) => (cur_vol - old_vol).abs() > 0.001 || cur_muted != old_muted,
       None => false,
@@ -143,11 +172,11 @@ impl Notch {
     *last_guard = Some((cur_vol, cur_muted));
 
     if changed {
-      *self.sound_passive_until.lock().unwrap() =
-        Some(std::time::Instant::now() + PASSIVE_DURATION);
-      if let Some(handle) = store.borrow::<slowshell_core::listeners::FdHandle>() {
-        let _ = handle.set_named_timer(PASSIVE_DURATION, NOTCH_PASSIVE_DISMISS);
-      }
+      *self
+        .sound_passive_until
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + PASSIVE_DURATION);
+      self.arm_passive_timer(store);
     }
 
     ItemEffect::Redraw
@@ -168,7 +197,10 @@ impl Notch {
       return ItemEffect::None;
     };
     let cur_brightness = data.brightness_percent;
-    let mut last_guard = self.last_brightness.lock().unwrap();
+    let mut last_guard = self
+      .last_brightness
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
     let changed = match *last_guard {
       Some(old_b) => cur_brightness != old_b,
       None => false,
@@ -176,11 +208,11 @@ impl Notch {
     *last_guard = Some(cur_brightness);
 
     if changed {
-      *self.brightness_passive_until.lock().unwrap() =
-        Some(std::time::Instant::now() + PASSIVE_DURATION);
-      if let Some(handle) = store.borrow::<slowshell_core::listeners::FdHandle>() {
-        let _ = handle.set_named_timer(PASSIVE_DURATION, NOTCH_PASSIVE_DISMISS);
-      }
+      *self
+        .brightness_passive_until
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + PASSIVE_DURATION);
+      self.arm_passive_timer(store);
     }
 
     ItemEffect::Redraw
@@ -196,7 +228,10 @@ impl Notch {
     let mut redraw = false;
     #[cfg(feature = "audio")]
     {
-      let mut until = self.sound_passive_until.lock().unwrap();
+      let mut until = self
+        .sound_passive_until
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       if let Some(t) = *until {
         if now >= t {
           *until = None;
@@ -206,7 +241,10 @@ impl Notch {
     }
     #[cfg(feature = "power")]
     {
-      let mut until = self.brightness_passive_until.lock().unwrap();
+      let mut until = self
+        .brightness_passive_until
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       if let Some(t) = *until {
         if now >= t {
           *until = None;
@@ -239,8 +277,8 @@ impl Component for Notch {
       EventFilter::Named(NOTCH_STATUS_CHANGED.into()),
       EventFilter::Named(NOTIF_CHANGED.into()),
       EventFilter::Named(NOTCH_PASSIVE_DISMISS.into()),
+      EventFilter::Named(NOTCH_TICK.into()),
       EventFilter::Named("config.reload".into()),
-      EventFilter::Tick,
     ];
     #[cfg(feature = "power")]
     {
@@ -265,6 +303,8 @@ impl Component for Notch {
       "bluetooth".into(),
       #[cfg(feature = "network")]
       "network".into(),
+      #[cfg(feature = "notifications")]
+      "notifications".into(),
       #[cfg(feature = "tray")]
       "tray".into(),
     ]
@@ -275,7 +315,10 @@ impl Component for Notch {
     {
       let shared = slowshell_services::audio::ensure(store);
       if let Ok(state) = shared.state.lock() {
-        *self.last_audio_state.lock().unwrap() = Some((state.volume, state.muted));
+        *self
+          .last_audio_state
+          .lock()
+          .unwrap_or_else(|e| e.into_inner()) = Some((state.volume, state.muted));
       }
       slowshell_services::start_foreground(store, "audio");
     }
@@ -297,27 +340,68 @@ impl Component for Notch {
     #[cfg(feature = "notifications")]
     {
       ensure_notifications(store);
+      slowshell_services::start_foreground(store, "notifications");
     }
     #[cfg(feature = "power")]
     {
       let shared = slowshell_services::power::ensure(store);
       if let Ok(data) = shared.data.lock() {
-        *self.last_brightness.lock().unwrap() = Some(data.brightness_percent);
+        *self
+          .last_brightness
+          .lock()
+          .unwrap_or_else(|e| e.into_inner()) = Some(data.brightness_percent);
       }
       slowshell_services::start_foreground(store, "power");
     }
 
-    for name in parse_notch_elements(options) {
-      slowshell_commons::notch::shared().with_service(&name, |service| {
-        service.start(store);
-      });
+    let elements = parse_notch_elements(options);
+    if elements.iter().any(|e| e == "system") {
+      slowshell_services::system::ensure(store, std::time::Duration::from_secs(2));
     }
 
-    let _ = store;
+    if self.tick_timer_fd.is_none()
+      && let Some(handle) = store.borrow::<FdHandle>()
+      && let Ok(fd) = handle.set_named_interval(std::time::Duration::from_secs(2), NOTCH_TICK)
+    {
+      self.tick_timer_fd = Some(fd);
+    }
+
+    let previous = std::mem::take(&mut self.started_services);
+    for old_name in previous {
+      if !elements.contains(&old_name) {
+        slowshell_commons::notch::shared().with_service(&old_name, |service| {
+          service.stop(store);
+        });
+      }
+    }
+
+    for name in elements {
+      let already_started = self.started_services.iter().any(|s| s == &name);
+      if !already_started {
+        slowshell_commons::notch::shared().with_service(&name, |service| {
+          service.start(store);
+        });
+        self.started_services.push(name);
+      }
+    }
   }
 
-  fn stop(&mut self, store: &Store, options: Option<&ComponentOptions>) {
-    for name in parse_notch_elements(options) {
+  fn stop(&mut self, store: &Store, _options: Option<&ComponentOptions>) {
+    if let Some(handle) = store.borrow::<FdHandle>() {
+      if let Some(fd) = self.tick_timer_fd.take() {
+        handle.stop_timer(fd);
+      }
+      if let Some(fd) = self
+        .passive_timer_fd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+      {
+        handle.stop_timer(fd);
+      }
+    }
+
+    for name in self.started_services.drain(..) {
       slowshell_commons::notch::shared().with_service(&name, |service| {
         service.stop(store);
       });
@@ -380,7 +464,19 @@ impl Component for Notch {
         }
         return Ok(ItemEffect::Redraw);
       }
-      ListenerAction::Timer { name, .. } if &**name == NOTCH_PASSIVE_DISMISS => {
+      ListenerAction::Named(n) if &**n == NOTCH_TICK => return Ok(ItemEffect::Redraw),
+      ListenerAction::Timer { name, .. } if &**name == NOTCH_TICK => {
+        return Ok(ItemEffect::Redraw);
+      }
+      ListenerAction::Timer { name, fd } if &**name == NOTCH_PASSIVE_DISMISS => {
+        let mut timer = self
+          .passive_timer_fd
+          .lock()
+          .unwrap_or_else(|e| e.into_inner());
+        if *timer == Some(*fd) {
+          *timer = None;
+        }
+        drop(timer);
         return Ok(self.dismiss_passive());
       }
       ListenerAction::UpdateCompositor(_) => return Ok(ItemEffect::Redraw),
@@ -718,7 +814,10 @@ impl Component for Notch {
       };
 
       if !is_over_notch || is_over_tray {
-        hovered.store(false, Ordering::Relaxed);
+        hovered
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .remove(&monitor);
         return None;
       }
 
@@ -733,14 +832,18 @@ impl Component for Notch {
             PopupPosition::Fixed(0.0)
           },
         ),
-        PanelEdge::Left { .. } | PanelEdge::Right { .. } => (
+        PanelEdge::Left { width } => (
           if !panel_name.is_empty() {
             PopupPosition::Panel {
               name: panel_name.clone().into(),
             }
           } else {
-            PopupPosition::Fixed(0.0)
+            PopupPosition::Fixed(width as f32)
           },
+          PopupPosition::Fixed(bounds.center_y() + 310.0),
+        ),
+        PanelEdge::Right { .. } => (
+          PopupPosition::Fixed(0.0),
           PopupPosition::Fixed(bounds.center_y() + 310.0),
         ),
       };
@@ -771,8 +874,9 @@ impl Component for Notch {
         iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) => {
           if shade_on_hover
             && hovered
-              .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-              .is_ok()
+              .lock()
+              .unwrap_or_else(|e| e.into_inner())
+              .insert(monitor.clone())
           {
             let open_action = ListenerAction::Payload {
               name: "popup.open".to_ustr(),

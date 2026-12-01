@@ -264,7 +264,6 @@ pub fn menu_trigger<'a>(
   EventWrapper::new(body, action).into()
 }
 
-#[allow(dead_code)]
 pub(crate) fn format_local_time(format: &str, fallback: &str) -> String {
   use std::fmt::Write;
 
@@ -283,12 +282,10 @@ pub(crate) fn format_local_time(format: &str, fallback: &str) -> String {
 }
 
 #[derive(Default)]
-#[allow(dead_code)]
 pub(crate) struct ScrollAccumulator {
   accum: std::sync::Mutex<f32>,
 }
 
-#[allow(dead_code)]
 impl ScrollAccumulator {
   pub(crate) fn push(&self, delta: mouse::ScrollDelta, pixel_step: f32) -> i32 {
     match delta {
@@ -346,7 +343,7 @@ pub fn component_to_foreground_services(name: &str) -> Vec<&'static str> {
     "core/network" | "network" => vec!["network"],
     "core/notifications" | "notifications" => vec!["notifications"],
     "core/tray" | "tray" => vec!["tray"],
-    "core/notch" | "notch" => vec!["audio", "power", "bluetooth", "network", "tray"],
+    "core/notch" | "notch" => vec!["audio", "power", "bluetooth", "network", "notifications", "tray"],
     _ => Vec::new(),
   }
 }

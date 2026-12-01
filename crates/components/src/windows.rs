@@ -152,7 +152,8 @@ impl Component for Windows {
 
     let icon_size = self
       .icon_size
-      .unwrap_or_else(|| style.length("icon-size").unwrap_or(22.0)) as u16;
+      .unwrap_or_else(|| style.length("icon-size").unwrap_or(22.0))
+      .max(1.0) as u16;
     let spacing = size.gap;
     let padding = size.padding();
 
@@ -169,25 +170,19 @@ impl Component for Windows {
     for app in apps.iter() {
       if matches!(previous_pinned, Some(true)) && !app.pinned {
         let sep: Element<'static, ItemMessage> = if horizontal {
-          container(
-            separator()
-              .vertical(true)
-              .size(0.1)
-              .opacity(separator_opacity)
-              .padding([10, 0]),
-          )
-          .padding([10, 0])
-          .into()
+          separator()
+            .vertical(true)
+            .size(0.1)
+            .opacity(separator_opacity)
+            .padding([10, 0])
+            .into()
         } else {
-          container(
-            separator()
-              .vertical(false)
-              .size(0.1)
-              .opacity(separator_opacity)
-              .padding([0, 10]),
-          )
-          .padding([10, 0])
-          .into()
+          separator()
+            .vertical(false)
+            .size(0.1)
+            .opacity(separator_opacity)
+            .padding([0, 10])
+            .into()
         };
         items.push(sep);
       }

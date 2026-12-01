@@ -103,12 +103,19 @@ impl Component for IconComp {
           use std::process::{Command, Stdio};
 
           if let Some((program, args)) = exec.split_first() {
-            let _ = Command::new(program)
-              .args(args)
-              .stdin(Stdio::null())
-              .stdout(Stdio::null())
-              .stderr(Stdio::null())
-              .spawn();
+            let program = program.clone();
+            let args = args.to_vec();
+            std::thread::spawn(move || {
+              if let Ok(mut child) = Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+              {
+                let _ = child.wait();
+              }
+            });
           }
 
           None

@@ -70,7 +70,10 @@ impl Component for NowPlaying {
     let Some(shared) = store.borrow::<SharedAudioState>() else {
       return false;
     };
-    let player = shared.player.lock().unwrap();
+    let player = shared
+      .player
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
     player.as_ref().is_some_and(|p| !p.title.is_empty())
   }
 
@@ -150,7 +153,10 @@ impl Component for NowPlaying {
         .size(icon_size)
         .color(prev_color)
         .into();
-      let prev_btn = clickable(prev_icon, |_, _, _| {
+      let prev_btn = clickable(prev_icon, move |_, _, _| {
+        if !can_go_previous {
+          return None;
+        }
         Some(ItemMessage::Action(ListenerAction::Payload {
           name: "audio.previous".into(),
           payload: None,
@@ -180,7 +186,10 @@ impl Component for NowPlaying {
         .size(icon_size)
         .color(next_color)
         .into();
-      let next_btn = clickable(next_icon, |_, _, _| {
+      let next_btn = clickable(next_icon, move |_, _, _| {
+        if !can_go_next {
+          return None;
+        }
         Some(ItemMessage::Action(ListenerAction::Payload {
           name: "audio.next".into(),
           payload: None,

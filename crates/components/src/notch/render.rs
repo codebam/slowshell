@@ -87,8 +87,8 @@ pub(super) fn render_workspaces_dots<'a>(
         .width(Length::Fixed(dot_width))
         .height(Length::Fixed(dot_height))
         .style(move |_| style);
-      let id = ws.id as u8;
-      Some(clickable_or_dot(dot.into(), id))
+      let idx = ws.idx;
+      Some(clickable_or_dot(dot.into(), idx))
     })
     .collect();
 
@@ -157,6 +157,7 @@ fn resolve_window_title(window: &slowshell_core::Window, store: &Store) -> Strin
   if let Some(name) = store
     .borrow::<DesktopEntries>()
     .map(|d| d.resolve_name(&window.class))
+    .filter(|name| !name.is_empty())
   {
     name.to_string()
   } else if !window.class.is_empty() {
@@ -244,7 +245,9 @@ pub(super) fn render_system<'a>(
   let gap = sys_computed.length("gap").unwrap_or(6.0);
 
   let sys = system_shared();
-  let snapshot = sys.snapshot.lock().unwrap();
+  let Ok(snapshot) = sys.snapshot.lock() else {
+    return None;
+  };
 
   let mut gauges: Vec<Element<'a, ItemMessage>> = Vec::new();
 
@@ -300,7 +303,11 @@ pub fn render_circular_gauge<'a>(
   icon_name: &'static str,
   size: f32,
 ) -> Element<'a, ItemMessage> {
-  let pct = pct.clamp(0.0, 100.0);
+  let pct = if pct.is_finite() {
+    pct.clamp(0.0, 100.0)
+  } else {
+    0.0
+  };
   let fg_hex = format!(
     "#{:02x}{:02x}{:02x}",
     (fg.r * 255.0) as u8,
@@ -395,7 +402,7 @@ pub(super) fn render_network<'a>(config: &'a Config, store: &'a Store) -> Elemen
 }
 
 pub(super) fn render_clock<'a>(config: &'a Config, fmt: &str) -> Element<'a, ItemMessage> {
-  let time_str = chrono::Local::now().format(fmt).to_string();
+  let time_str = crate::format_local_time(fmt, "%H:%M");
   config.text(time_str, &["notch", "clock"]).into()
 }
 
@@ -582,7 +589,7 @@ pub(super) fn render_tray<'a>(
   let items = slowshell_services::tray::shared()
     .state
     .lock()
-    .unwrap()
+    .unwrap_or_else(|e| e.into_inner())
     .items
     .clone();
 
@@ -614,14 +621,17 @@ pub(super) fn render_tray<'a>(
       let has_menu = menu_path.is_some();
 
       let el = clickable(el, move |_event, _layout, cursor| {
-        if menu_suppressed {
-          return None;
-        }
         if has_menu {
+          if menu_suppressed {
+            return None;
+          }
           let Some(point) = cursor.position() else {
             return None;
           };
-          *shared.selected.lock().unwrap() = Some(address.clone());
+          *shared
+            .selected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(address.clone());
           shared.reset_nav();
           if let Some(path) = &menu_path {
             let _ = shared.cmd_tx.send(TrayCmd::AboutToShow {
@@ -641,10 +651,11 @@ pub(super) fn render_tray<'a>(
           );
           Some(ItemMessage::Action(action))
         } else {
-          let _ = shared.cmd_tx.send(TrayCmd::Activate {
+          let point = cursor.position().unwrap_or_default();
+          let _ = shared.cmd_tx.send(TrayCmd::ActivateDefault {
             address: address.clone(),
-            menu_path: String::new(),
-            submenu_id: 0,
+            x: point.x as i32,
+            y: point.y as i32,
           });
           None
         }
@@ -695,7 +706,13 @@ fn render_tray_item<'a>(
   }
 
   if let Some((w, h, rgba)) = &item.pixmap {
-    if *w > 0 && *h > 0 && !rgba.is_empty() {
+    if *w > 0
+      && *h > 0
+      && (*w as usize)
+        .checked_mul(*h as usize)
+        .and_then(|n| n.checked_mul(4))
+        == Some(rgba.len())
+    {
       let handle = Icon::<ItemMessage>::from_pixmap(&item.address, *w, *h, rgba);
       return Some(
         iced::widget::image(handle)

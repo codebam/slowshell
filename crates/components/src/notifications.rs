@@ -121,7 +121,11 @@ impl Component for Notifications {
 
     let dnd = self.shared.dnd.load(Ordering::Relaxed);
     let unread = {
-      let state = self.shared.state.lock().unwrap();
+      let state = self
+        .shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       state.unread_count
     };
 

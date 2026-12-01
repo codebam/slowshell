@@ -115,7 +115,11 @@ impl Component for Bluetooth {
 
     let powered = self.shared.powered.load(Ordering::Relaxed);
     let connected_count = {
-      let state = self.shared.state.lock().unwrap();
+      let state = self
+        .shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       state.devices.iter().filter(|d| d.connected).count()
     };
 
@@ -129,8 +133,10 @@ impl Component for Bluetooth {
       text_color
     };
 
-    let icon: Element<'a, ItemMessage> =
-      Icon::new(icon_name).size(icon_size - 1).color(color).into();
+    let icon: Element<'a, ItemMessage> = Icon::new(icon_name)
+      .size(icon_size.saturating_sub(1).max(1))
+      .color(color)
+      .into();
 
     let content = container(icon);
 

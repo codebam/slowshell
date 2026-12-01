@@ -102,7 +102,7 @@ impl Component for SystemTray {
     let items = slowshell_services::tray::shared()
       .state
       .lock()
-      .unwrap()
+      .unwrap_or_else(|e| e.into_inner())
       .items
       .clone();
 
@@ -123,31 +123,44 @@ impl Component for SystemTray {
         let monitor = monitor.clone();
         let has_menu = menu_path.is_some();
         let el = clickable(el, move |_, _, cursor| {
-          if !has_menu || menu_suppressed {
-            return None;
-          }
-          let Some(point) = cursor.position() else {
-            return None;
-          };
-          *shared.selected.lock().unwrap() = Some(address.clone());
-          shared.reset_nav();
-          if let Some(path) = &menu_path {
-            let _ = shared.cmd_tx.send(TrayCmd::AboutToShow {
+          if has_menu {
+            if menu_suppressed {
+              return None;
+            }
+            let Some(point) = cursor.position() else {
+              return None;
+            };
+            *shared
+              .selected
+              .lock()
+              .unwrap_or_else(|e| e.into_inner()) = Some(address.clone());
+            shared.reset_nav();
+            if let Some(path) = &menu_path {
+              let _ = shared.cmd_tx.send(TrayCmd::AboutToShow {
+                address: address.clone(),
+                menu_path: path.clone(),
+                submenu_id: 0,
+              });
+            }
+            let action = popup_open_action(
+              &MenuConfig {
+                content: "menus/tray".into(),
+                panel_name: None,
+                position,
+              },
+              point,
+              &monitor,
+            );
+            Some(ItemMessage::Action(action))
+          } else {
+            let point = cursor.position().unwrap_or_default();
+            let _ = shared.cmd_tx.send(TrayCmd::ActivateDefault {
               address: address.clone(),
-              menu_path: path.clone(),
-              submenu_id: 0,
+              x: point.x as i32,
+              y: point.y as i32,
             });
+            None
           }
-          let action = popup_open_action(
-            &MenuConfig {
-              content: "menus/tray".into(),
-              panel_name: None,
-              position,
-            },
-            point,
-            &monitor,
-          );
-          Some(ItemMessage::Action(action))
         });
         tray = tray.push(el);
       }
@@ -167,7 +180,13 @@ fn render_item<'a>(item: &TrayItem, size: u16, color: Color) -> Option<Element<'
   }
 
   if let Some((w, h, rgba)) = &item.pixmap {
-    if *w > 0 && *h > 0 && !rgba.is_empty() {
+    if *w > 0
+      && *h > 0
+      && (*w as usize)
+        .checked_mul(*h as usize)
+        .and_then(|n| n.checked_mul(4))
+        == Some(rgba.len())
+    {
       let handle = Icon::<ItemMessage>::from_pixmap(&item.address, *w, *h, rgba);
       return Some(
         image(handle)

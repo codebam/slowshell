@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use chrono::Local;
 use iced::{
   Alignment, Element,
   widget::{Space, column, container},
@@ -36,9 +35,8 @@ impl Clock {
 
   fn update_time(&mut self, options: Option<&ComponentOptions>) {
     let format = options.and_then(|x| x.str("format")).unwrap_or("%H:%M");
-    let now = Local::now();
 
-    self.time = now.format(format).to_string();
+    self.time = crate::format_local_time(format, "%H:%M");
     self.parts = self
       .time
       .split(|c: char| c == ':' || c.is_whitespace())
@@ -73,7 +71,7 @@ impl Component for Clock {
     if let Ok(fd) = handle.set_named_interval(
       Duration::from_secs(
         options
-          .and_then(|o| o.int("update-time").map(|x| x as u64))
+          .and_then(|o| o.int("update-time").map(|x| x.max(1) as u64))
           .unwrap_or(60),
       ),
       TICK,

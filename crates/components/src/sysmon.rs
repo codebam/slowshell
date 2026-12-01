@@ -174,7 +174,12 @@ impl Component for SystemMon {
       .unwrap_or(theme.text);
 
     let items = Self::items(options);
-    let snapshot = self.shared.snapshot.lock().unwrap().clone();
+    let snapshot = self
+      .shared
+      .snapshot
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
 
     let contents = items.into_iter().map(|item| {
       self.view_item(
@@ -253,8 +258,8 @@ impl SystemMon {
         "CPU",
         format!("{:.0}%", snapshot.cpu_usage),
         match snapshot.cpu_usage {
-          70.0..100. => Some(theme.red),
-          50.0..70. => Some(theme.yellow),
+          v if v >= 70.0 => Some(theme.red),
+          v if v >= 50.0 => Some(theme.yellow),
           _ => None,
         },
       ),
@@ -271,8 +276,8 @@ impl SystemMon {
         "MEM",
         format!("{:.0}%", snapshot.mem_usage),
         match snapshot.mem_usage {
-          70.0..100. => Some(theme.red),
-          50.0..70. => Some(theme.yellow),
+          v if v >= 70.0 => Some(theme.red),
+          v if v >= 50.0 => Some(theme.yellow),
           _ => None,
         },
       ),
@@ -284,9 +289,9 @@ impl SystemMon {
           .temperature
           .map(|temp| format!("{temp:.0}°C"))
           .unwrap_or_else(|| "--".into()),
-        match snapshot.mem_usage {
-          60.0..70. => Some(theme.yellow),
-          _ if snapshot.mem_usage > 70. => Some(theme.red),
+        match snapshot.temperature {
+          Some(t) if t >= 80.0 => Some(theme.red),
+          Some(t) if t >= 65.0 => Some(theme.yellow),
           _ => None,
         },
       ),
@@ -341,6 +346,7 @@ impl SystemMon {
     };
 
     let pct_item = matches!(item, SystemItem::Cpu | SystemItem::Mem | SystemItem::Temp);
+    let temp_available = !matches!(item, SystemItem::Temp) || snapshot.temperature.is_some();
 
     let red = theme.red;
     let yellow = theme.yellow;
@@ -353,8 +359,8 @@ impl SystemMon {
 
       let threshold = match item {
         SystemItem::Cpu | SystemItem::Mem => match value_num {
-          70.0..100.0 => Some(red),
-          50.0..70.0 => Some(yellow),
+          v if v >= 70.0 => Some(red),
+          v if v >= 50.0 => Some(yellow),
           _ => None,
         },
         SystemItem::Temp => c,
@@ -362,7 +368,7 @@ impl SystemMon {
       };
       let color = threshold.unwrap_or(base_color);
 
-      let value = if pct_item {
+      let value = if pct_item && temp_available {
         match item {
           SystemItem::Temp => format!("{value_num:.0}°C"),
           _ => format!("{value_num:.0}%"),
@@ -428,7 +434,7 @@ impl SystemMon {
             0,
             if percents {
               text(label.trim_end_matches("%").to_string())
-                .size(font_size - 2.0)
+                .size((font_size - 2.0).max(1.0))
                 .color(color)
                 .into()
             } else {
@@ -464,7 +470,7 @@ impl SystemMon {
       }
     };
 
-    if pct_item {
+    if pct_item && temp_available {
       Animated::new(value_num, build).into()
     } else {
       build(&value_num)

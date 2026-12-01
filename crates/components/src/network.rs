@@ -108,7 +108,12 @@ impl Component for Network {
       .map(|c| c.to_iced())
       .unwrap_or(theme.subtext);
 
-    let inner = self.shared.state.lock().unwrap().clone();
+    let inner = self
+      .shared
+      .state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
     let wifi_enabled = self.shared.wifi_enabled.load(Ordering::Relaxed);
 
     let (icon, color) = if let Some(wifi) = &inner.wifi_connected {

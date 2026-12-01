@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use iced::{
   Element, Event, mouse,
@@ -16,13 +16,15 @@ use slowshell_services::util::drain_signal_fd;
 use slowshell_widgets::{EventWrapper, Icon};
 
 use crate::{
-  Component, ComponentContext, ComponentOptions, MenuConfig, popup_open_action, spaced_component,
+  Component, ComponentContext, ComponentOptions, MenuConfig, ScrollAccumulator, popup_open_action,
+  spaced_component,
 };
 
 pub struct Audio {
   shared: SharedAudioState,
   last_revision: u64,
   shared_in_store: bool,
+  scroll: Arc<ScrollAccumulator>,
 }
 
 impl Audio {
@@ -31,6 +33,7 @@ impl Audio {
       shared: slowshell_services::audio::shared(),
       last_revision: 0,
       shared_in_store: false,
+      scroll: Arc::new(ScrollAccumulator::default()),
     }
   }
 }
@@ -120,12 +123,20 @@ impl Component for Audio {
       .unwrap_or(theme.primary);
 
     let (vol, muted) = {
-      let state = self.shared.state.lock().unwrap();
+      let state = self
+        .shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       (state.volume, state.muted)
     };
 
     let track_info = {
-      let player = self.shared.player.lock().unwrap();
+      let player = self
+        .shared
+        .player
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       player.as_ref().and_then(|p| {
         if p.playback_status == "Playing" || p.playback_status == "Paused" {
           if !p.title.is_empty() {
@@ -187,6 +198,7 @@ impl Component for Audio {
 
     let menu_suppressed = ctx.menu_suppressed;
     let monitor = ctx.monitor.to_ustr();
+    let scroll = Arc::clone(&self.scroll);
 
     let action =
       move |event: &Event, layout: iced::advanced::layout::Layout<'_>, cursor: mouse::Cursor| {
@@ -194,17 +206,16 @@ impl Component for Audio {
           return None;
         }
 
-        // TODO: Fix audio scroll and slider
         match event {
           Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-            let y = match delta {
-              mouse::ScrollDelta::Lines { y, .. } => *y,
-              mouse::ScrollDelta::Pixels { y, .. } => *y / 20.0,
-            };
-            let step = if y > 0.0 { 0.05 } else { -0.05 };
+            let steps = scroll.push(*delta, 20.0);
+            if steps == 0 {
+              return None;
+            }
+            let step = (steps as f32 * 0.05).clamp(-0.25, 0.25);
             Some(ItemMessage::Action(ListenerAction::Payload {
               name: "audio.step".into(),
-              payload: Some(PayloadBox::new(step as f32)),
+              payload: Some(PayloadBox::new(step)),
             }))
           }
           Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)) => {
