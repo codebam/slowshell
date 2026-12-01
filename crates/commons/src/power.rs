@@ -102,14 +102,14 @@ pub fn brightness_icon(percent: u8) -> &'static str {
 pub fn battery_icon(charging: bool, percent: Option<u8>) -> &'static str {
   match (charging, percent) {
     (true, Some(p)) => match p {
-      80..=100 => "battery-full-charging-symbolic",
+      80.. => "battery-full-charging-symbolic",
       40..=79 => "battery-good-charging-symbolic",
       20..=39 => "battery-low-charging-symbolic",
       _ => "battery-caution-charging-symbolic",
     },
     (true, None) => "battery-caution-charging-symbolic",
     (false, Some(p)) => match p {
-      80..=100 => "battery-full-symbolic",
+      80.. => "battery-full-symbolic",
       40..=79 => "battery-good-symbolic",
       20..=39 => "battery-low-symbolic",
       _ => "battery-caution-symbolic",

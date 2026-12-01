@@ -93,7 +93,9 @@ impl NotchStatusStore {
     }
 
     if let Ok(mut services) = self.services.lock() {
-      services.extend(taken);
+      for (name, service) in taken {
+        services.entry(name).or_insert(service);
+      }
     }
   }
 }

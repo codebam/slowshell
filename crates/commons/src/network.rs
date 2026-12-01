@@ -78,7 +78,7 @@ pub type SharedNetworkState = Arc<NetworkState>;
 
 pub fn signal_icon(strength: u8) -> &'static str {
   match strength {
-    80..=100 => "network-wireless-signal-excellent-symbolic",
+    80.. => "network-wireless-signal-excellent-symbolic",
     60..=79 => "network-wireless-signal-good-symbolic",
     40..=59 => "network-wireless-signal-ok-symbolic",
     20..=39 => "network-wireless-signal-weak-symbolic",

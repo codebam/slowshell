@@ -56,7 +56,7 @@ pub struct DesktopEntriesData {
 #[derive(Clone)]
 pub struct DesktopEntries {
   data: Arc<RwLock<DesktopEntriesData>>,
-  pub name_cache: RefCell<HashMap<Ustr, Ustr>>,
+  name_cache: RefCell<(u64, HashMap<Ustr, Ustr>)>,
 }
 
 fn parse_entry(path: &Path) -> Option<(AppEntry, Vec<String>)> {
@@ -211,7 +211,7 @@ impl DesktopEntries {
     if store.borrow::<DesktopEntries>().is_none() {
       let entries = DesktopEntries {
         data: Arc::new(RwLock::new(DesktopEntriesData::default())),
-        name_cache: RefCell::new(Default::default()),
+        name_cache: RefCell::new((0, HashMap::new())),
       };
 
       Self::initialize(store, &entries);
@@ -238,7 +238,7 @@ impl DesktopEntries {
 
   pub fn reload(&self, notify: Option<OwnedFd>) {
     *self.data.write().unwrap() = load_entries();
-    self.name_cache.borrow_mut().clear();
+    self.name_cache.borrow_mut().1.clear();
     GLOBAL_VERSION.fetch_add(1, Ordering::SeqCst);
 
     if let Some(notify) = notify {
@@ -248,8 +248,16 @@ impl DesktopEntries {
   }
 
   pub fn resolve_name(&self, app_id: &str) -> Ustr {
-    if let Some(cached_name) = self.name_cache.borrow().get(app_id) {
-      return cached_name.clone();
+    let ver = GLOBAL_VERSION.load(Ordering::Acquire);
+    {
+      let mut cache = self.name_cache.borrow_mut();
+      if cache.0 != ver {
+        cache.1.clear();
+        cache.0 = ver;
+      }
+      if let Some(cached_name) = cache.1.get(app_id) {
+        return cached_name.clone();
+      }
     }
 
     let target_id = app_id
@@ -280,10 +288,12 @@ impl DesktopEntries {
       .to_ustr();
 
     if !is_empty {
-      self
-        .name_cache
-        .borrow_mut()
-        .insert(app_id.to_ustr(), final_name.clone());
+      let mut cache = self.name_cache.borrow_mut();
+      if cache.0 != ver {
+        cache.1.clear();
+        cache.0 = ver;
+      }
+      cache.1.insert(app_id.to_ustr(), final_name.clone());
     }
 
     final_name
@@ -379,8 +389,8 @@ pub fn spawn_exec(exec_line: &str) {
     guard.clone()
   };
 
-  let clean_cmd = clean_exec(exec_line);
-  if clean_cmd.is_empty() {
+  let cmd_parts = parse_exec_args(exec_line);
+  if cmd_parts.is_empty() || cmd_parts[0].is_empty() {
     return;
   }
 
@@ -388,7 +398,6 @@ pub fn spawn_exec(exec_line: &str) {
     && !args.is_empty()
   {
     let mut final_parts = Vec::new();
-    let cmd_parts = shlex_split(&clean_cmd);
     let mut replaced = false;
 
     for part in args {
@@ -406,14 +415,10 @@ pub fn spawn_exec(exec_line: &str) {
 
     final_parts
   } else {
-    let parts = shlex_split(&clean_cmd);
-    if parts.is_empty() {
-      return;
-    }
-    parts
+    cmd_parts
   };
 
-  if parts.is_empty() {
+  if parts.is_empty() || parts[0].is_empty() {
     return;
   }
 
@@ -434,18 +439,26 @@ pub fn spawn_exec(exec_line: &str) {
     });
   }
 
-  let _ = cmd.spawn();
+  if let Ok(mut child) = cmd.spawn() {
+    std::thread::spawn(move || {
+      let _ = child.wait();
+    });
+  }
 }
 
-fn clean_exec(exec: &str) -> String {
-  let mut result = Vec::new();
-  for word in exec.split_whitespace() {
-    if word.starts_with('%') {
-      continue;
-    }
-    result.push(word);
-  }
-  result.join(" ")
+fn is_field_code(token: &str) -> bool {
+  matches!(
+    token,
+    "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
+  )
+}
+
+fn parse_exec_args(exec: &str) -> Vec<String> {
+  shlex_split(exec)
+    .into_iter()
+    .filter(|tok| !is_field_code(tok))
+    .map(|tok| tok.replace("%%", "%"))
+    .collect()
 }
 
 fn shlex_split(cmd: &str) -> Vec<String> {
@@ -453,9 +466,19 @@ fn shlex_split(cmd: &str) -> Vec<String> {
   let mut current = String::new();
   let mut in_quotes = false;
   let mut quote_char = ' ';
+  let mut escaped = false;
 
   for c in cmd.chars() {
+    if escaped {
+      current.push(c);
+      escaped = false;
+      continue;
+    }
+
     match c {
+      '\\' if !in_quotes || quote_char == '"' => {
+        escaped = true;
+      }
       '"' | '\'' if !in_quotes => {
         in_quotes = true;
         quote_char = c;
@@ -473,6 +496,10 @@ fn shlex_split(cmd: &str) -> Vec<String> {
         current.push(c);
       }
     }
+  }
+
+  if escaped {
+    current.push('\\');
   }
 
   if !current.is_empty() {
@@ -493,8 +520,25 @@ mod tests {
   fn empty_entries() -> DesktopEntries {
     DesktopEntries {
       data: Arc::new(RwLock::new(DesktopEntriesData::default())),
-      name_cache: RefCell::new(Default::default()),
+      name_cache: RefCell::new((0, HashMap::new())),
     }
+  }
+
+  #[test]
+  fn parse_exec_args_strips_quoted_field_codes_and_preserves_spaces() {
+    assert_eq!(
+      parse_exec_args(r#""/opt/My  App/run" --flag "a \"b\" c" "%F" %u 100%%"#),
+      vec![
+        "/opt/My  App/run",
+        "--flag",
+        r#"a "b" c"#,
+        "100%",
+      ]
+    );
+    assert_eq!(
+      parse_exec_args(r#"sh -c "printf %s foo""#),
+      vec!["sh", "-c", "printf %s foo"]
+    );
   }
 
   #[test]
