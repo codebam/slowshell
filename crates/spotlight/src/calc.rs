@@ -171,18 +171,18 @@ impl Parser {
   }
 
   fn parse_mul_div(&mut self) -> Result<f64, ()> {
-    let mut left = self.parse_power()?;
+    let mut left = self.parse_unary()?;
 
     while let Some(tok) = self.peek() {
       match tok {
         Token::Star => {
           self.next();
-          let right = self.parse_power()?;
+          let right = self.parse_unary()?;
           left *= right;
         }
         Token::Slash => {
           self.next();
-          let right = self.parse_power()?;
+          let right = self.parse_unary()?;
           if right == 0.0 {
             return Err(());
           }
@@ -190,7 +190,7 @@ impl Parser {
         }
         Token::Percent => {
           self.next();
-          let right = self.parse_power()?;
+          let right = self.parse_unary()?;
           if right == 0.0 {
             return Err(());
           }
@@ -204,11 +204,11 @@ impl Parser {
   }
 
   fn parse_power(&mut self) -> Result<f64, ()> {
-    let base = self.parse_unary()?;
+    let base = self.parse_primary()?;
 
     if let Some(Token::Caret) = self.peek() {
       self.next();
-      let exponent = self.nested(|parser| parser.parse_power())?;
+      let exponent = self.nested(|parser| parser.parse_unary())?;
       Ok(base.powf(exponent))
     } else {
       Ok(base)
@@ -225,7 +225,7 @@ impl Parser {
         self.next();
         Ok(-self.nested(|parser| parser.parse_unary())?)
       }
-      _ => self.parse_primary(),
+      _ => self.parse_power(),
     }
   }
 
@@ -334,15 +334,13 @@ pub fn try_eval(input: &str) -> Option<f64> {
   let has_operator = trimmed
     .chars()
     .any(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '^'));
-  let has_func = trimmed.contains("sqrt")
-    || trimmed.contains("cbrt")
-    || trimmed.contains("abs")
-    || trimmed.contains("sin")
-    || trimmed.contains("cos")
-    || trimmed.contains("tan")
-    || trimmed.contains("log")
-    || trimmed.contains("ln")
-    || trimmed.contains("pi");
+  let lower = trimmed.to_ascii_lowercase();
+  let has_func = [
+    "sqrt", "cbrt", "abs", "sin", "cos", "tan", "asin", "acos", "atan", "log", "ln", "round",
+    "floor", "ceil", "pi",
+  ]
+  .iter()
+  .any(|name| lower.contains(name));
 
   if !has_operator && !has_func {
     return None;
@@ -369,16 +367,26 @@ fn eval_inner(trimmed: &str) -> Result<f64, ()> {
     return Err(());
   }
 
-  Ok(result)
+  Ok(if result == 0.0 { 0.0 } else { result })
 }
 
 pub fn format_result(val: f64) -> String {
+  let val = if val == 0.0 { 0.0 } else { val };
   if val.fract() == 0.0 && val.abs() < 1e15 {
-    format!("{:.0}", val)
+    let formatted = format!("{:.0}", val);
+    if formatted == "-0" {
+      "0".to_string()
+    } else {
+      formatted
+    }
   } else {
     let s = format!("{:.6}", val);
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_string()
+    if trimmed == "-0" {
+      "0".to_string()
+    } else {
+      trimmed.to_string()
+    }
   }
 }
 
@@ -428,5 +436,31 @@ mod tests {
 
     let shallow = format!("{}1{}", "abs(".repeat(20), ")".repeat(20));
     assert_eq!(eval(&shallow), Ok(1.0));
+  }
+
+  #[test]
+  fn unary_power_precedence_and_associativity() {
+    assert_eq!(eval("-2^2"), Ok(-4.0));
+    assert_eq!(eval("(-2)^2"), Ok(4.0));
+    assert_eq!(eval("2^-3"), Ok(0.125));
+    assert_eq!(eval("2^3^2"), Ok(512.0));
+  }
+
+  #[test]
+  fn trigger_handles_case_insensitive_and_rounding_funcs() {
+    assert_eq!(try_eval("SQRT(16)"), Some(4.0));
+    assert_eq!(try_eval("ROUND(2.6)"), Some(3.0));
+    assert_eq!(try_eval("FLOOR(2.9)"), Some(2.0));
+    assert_eq!(try_eval("CEIL(2.1)"), Some(3.0));
+    assert!(try_eval("PI").is_some());
+  }
+
+  #[test]
+  fn normalizes_negative_zero() {
+    assert_eq!(format_result(-0.0), "0");
+    assert_eq!(format_result(-1e-9), "0");
+    let zero = eval("-0").unwrap();
+    assert_eq!(zero, 0.0);
+    assert!(!zero.is_sign_negative());
   }
 }

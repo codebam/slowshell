@@ -33,12 +33,17 @@ pub fn spawn_app(exec_line: &str) {
 }
 
 fn record_launch(exec_line: &str) {
-  let Some(id) = EXEC_INDEX.read().unwrap().get(exec_line).cloned() else {
+  let Some(id) = EXEC_INDEX
+    .read()
+    .unwrap_or_else(|e| e.into_inner())
+    .get(exec_line)
+    .cloned()
+  else {
     return;
   };
 
   let counts = {
-    let mut usage = USAGE.lock().unwrap();
+    let mut usage = USAGE.lock().unwrap_or_else(|e| e.into_inner());
     let count = usage.entry(id).or_insert(0);
     *count = count.saturating_add(1);
     usage.clone()
@@ -57,13 +62,13 @@ pub fn search_applications(query: &str, store: &Store) -> Vec<SpotlightItem> {
   };
   let apps = entries.apps();
   refresh_index(&apps);
-  let usage = USAGE.lock().unwrap();
+  let usage = USAGE.lock().unwrap_or_else(|e| e.into_inner());
   search(&apps, query, &usage)
 }
 
 fn refresh_index(apps: &[AppEntry]) {
   let version = DesktopEntries::global_version();
-  let mut index = EXEC_INDEX.write().unwrap();
+  let mut index = EXEC_INDEX.write().unwrap_or_else(|e| e.into_inner());
 
   if EXEC_INDEX_VERSION.load(Ordering::Relaxed) == version && !index.is_empty() {
     return;

@@ -183,6 +183,16 @@ pub struct SpotlightModes {
   cache_enabled: bool,
   results: RefCell<HashMap<Ustr, (u64, Arc<Vec<SpotlightItem>>)>>,
   versions: HashMap<Ustr, Box<dyn Fn() -> u64 + Send + Sync>>,
+  cliphist_watcher: Option<std::process::Child>,
+}
+
+impl Drop for SpotlightModes {
+  fn drop(&mut self) {
+    if let Some(mut child) = self.cliphist_watcher.take() {
+      let _ = child.kill();
+      let _ = child.wait();
+    }
+  }
 }
 
 impl SpotlightModes {
@@ -194,6 +204,7 @@ impl SpotlightModes {
       cache_enabled: false,
       results: RefCell::new(HashMap::new()),
       versions: HashMap::new(),
+      cliphist_watcher: None,
     }
   }
 }
@@ -250,13 +261,13 @@ impl Default for SpotlightModes {
     );
 
     modes.triggers.push(Trigger {
-      target_mode: calc_mode,
-      check: Box::new(|q| calc::try_eval(q).is_some()),
+      target_mode: "commands".into(),
+      check: Box::new(|q| q.starts_with('/')),
     });
 
     modes.triggers.push(Trigger {
-      target_mode: "commands".into(),
-      check: Box::new(|q| q.starts_with("/") || q == "/"),
+      target_mode: calc_mode,
+      check: Box::new(|q| calc::try_eval(q).is_some()),
     });
 
     modes
@@ -265,17 +276,48 @@ impl Default for SpotlightModes {
 
 impl SpotlightModes {
   pub fn configure(&mut self, config: &Config) {
-    self.cache_enabled = config
+    let (cache, cliphist) = config
       .typed::<SpotlightConfig>()
-      .map(|c| {
-        if c.cliphist {
-          let _ = Command::new("wl-paste")
-            .args(["--watch", "cliphist", "store"])
-            .spawn();
-        }
-        c.cache
-      })
-      .unwrap_or(false);
+      .map(|c| (c.cache, c.cliphist))
+      .unwrap_or((false, false));
+
+    self.cache_enabled = cache;
+    if !cache {
+      self.results.borrow_mut().clear();
+    }
+
+    if cliphist {
+      let alive = self
+        .cliphist_watcher
+        .as_mut()
+        .is_some_and(|child| child.try_wait().ok().flatten().is_none());
+      if !alive {
+        self.cliphist_watcher = Command::new("wl-paste")
+          .args(["--watch", "cliphist", "store"])
+          .stdin(Stdio::null())
+          .stdout(Stdio::null())
+          .stderr(Stdio::null())
+          .spawn()
+          .ok();
+      }
+    } else if let Some(mut child) = self.cliphist_watcher.take() {
+      let _ = child.kill();
+      let _ = child.wait();
+    }
+  }
+
+  pub fn resolve_mode(&self, base_mode: &Ustr, query: &str) -> Ustr {
+    if !self.allow_triggers.contains(base_mode) {
+      return base_mode.clone();
+    }
+
+    for trigger in &self.triggers {
+      if (trigger.check)(query) {
+        return trigger.target_mode.clone();
+      }
+    }
+
+    base_mode.clone()
   }
 
   pub fn precache(&self, store: &Store) {
@@ -373,6 +415,27 @@ struct SpotlightInner {
   visible_end_idx: usize,
 }
 
+impl SpotlightInner {
+  fn reset_state(&mut self) {
+    self.current_mode = "applications".into();
+    self.base_mode = "applications".into();
+    self.search.clear();
+    self.selected_index = 0;
+    self.action_index = 0;
+    self.display_index = 0;
+    self.requested_style = None;
+    self.expanded = None;
+    self.visible_start_idx = 0;
+    self.visible_end_idx = WINDOW_LEN;
+  }
+
+  fn request_close(&mut self) {
+    self.reset_state();
+    self.should_close = true;
+    self.pending_action = None;
+  }
+}
+
 pub struct Spotlight {
   inner: Arc<Mutex<SpotlightInner>>,
   shown: bool,
@@ -386,6 +449,38 @@ fn scroll_target(selected: usize, start: usize, end: usize, page: usize) -> Opti
   } else {
     None
   }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_grid(
+  dx: f32,
+  dy: f32,
+  width: f32,
+  spacing: f32,
+  columns: usize,
+  tile_height: f32,
+  start: usize,
+  end: usize,
+) -> Option<usize> {
+  if dx < 0.0 || dy < 0.0 || width <= 0.0 || tile_height <= 0.0 || columns == 0 || start >= end {
+    return None;
+  }
+
+  let tile_width = ((width - spacing * (columns as f32 - 1.0)) / columns as f32).max(1.0);
+  let step_x = tile_width + spacing;
+  let step_y = tile_height + spacing;
+  let col = (dx / step_x).floor() as usize;
+  let row = (dy / step_y).floor() as usize;
+
+  if col >= columns {
+    return None;
+  }
+  if dx - (col as f32) * step_x > tile_width || dy - (row as f32) * step_y > tile_height {
+    return None;
+  }
+
+  let idx = start + row * columns + col;
+  (idx < end).then_some(idx)
 }
 
 impl Spotlight {
@@ -467,7 +562,7 @@ impl Spotlight {
   }
 
   fn open(&self, request: Option<&SpotlightRequest>) {
-    let mut inner = self.inner.lock().unwrap();
+    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
     inner.search.clear();
     inner.selected_index = 0;
     inner.action_index = 0;
@@ -486,31 +581,31 @@ impl Spotlight {
   }
 
   fn close(&self) {
-    let mut inner = self.inner.lock().unwrap();
-    inner.current_mode = "applications".into();
-    inner.base_mode = "applications".into();
-    inner.search.clear();
-    inner.selected_index = 0;
-    inner.action_index = 0;
-    inner.display_index = 0;
-    inner.requested_style = None;
-    inner.expanded = None;
+    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.reset_state();
+    inner.should_close = false;
+    inner.pending_action = None;
   }
 }
 
 fn copy_to_clipboard(text: &str) {
-  if let Ok(mut child) = Command::new("wl-copy")
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-  {
-    if let Some(mut stdin) = child.stdin.take() {
-      use std::io::Write;
-      let _ = stdin.write_all(text.as_bytes());
-    }
-    let _ = child.wait();
-  }
+  let text = text.to_string();
+  let _ = std::thread::Builder::new()
+    .name("slowshell-wl-copy".into())
+    .spawn(move || {
+      if let Ok(mut child) = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+      {
+        if let Some(mut stdin) = child.stdin.take() {
+          use std::io::Write;
+          let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+      }
+    });
 }
 
 enum ModeResult {
@@ -608,7 +703,7 @@ impl DesktopItem for Spotlight {
     match message {
       ItemMessage::Effect(_, ItemEffect::Redraw) => {
         let (should_close, query, action) = {
-          let mut inner = self.inner.lock().unwrap();
+          let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
           (
             inner.should_close,
             inner.search.clone(),
@@ -627,14 +722,15 @@ impl DesktopItem for Spotlight {
         return ItemEffect::Redraw;
       }
       ItemMessage::Effect(_, ItemEffect::Custom([0, start, end, _])) => {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.visible_start_idx = *start;
         inner.visible_end_idx = *end;
         return ItemEffect::Redraw;
       }
       ItemMessage::Effect(_, ItemEffect::Custom([2, index, _, _])) => {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.selected_index = *index;
+        inner.action_index = 0;
         return ItemEffect::Redraw;
       }
       _ => {}
@@ -665,14 +761,24 @@ impl DesktopItem for Spotlight {
     let (
       current_mode,
       search,
-      selected,
-      action_index,
+      mut selected,
+      mut action_index,
       win_start,
       mut display_index,
       requested_style,
       expanded,
     ) = {
-      let mut inner = self.inner.lock().unwrap();
+      let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+      let resolved = modes.resolve_mode(&inner.base_mode, &inner.search);
+      if resolved != inner.current_mode {
+        inner.current_mode = resolved;
+        inner.selected_index = 0;
+        inner.action_index = 0;
+        inner.display_index = 0;
+        inner.expanded = None;
+        inner.visible_start_idx = 0;
+        inner.visible_end_idx = WINDOW_LEN;
+      }
       (
         inner.current_mode.clone(),
         inner.search.clone(),
@@ -697,7 +803,8 @@ impl DesktopItem for Spotlight {
     if display_index >= allowed.len() {
       display_index = 0;
     }
-    if let Ok(mut inner) = self.inner.lock() {
+    {
+      let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
       inner.display_index = display_index;
     }
     let display = allowed
@@ -742,9 +849,12 @@ impl DesktopItem for Spotlight {
 
     let mut actions: Vec<Vec<SpotlightActionDef>> = Vec::new();
     let body: Element<'a, ItemMessage>;
+    let mut is_single = false;
+    let mut list_render_end = 0usize;
 
     match mode_result {
       ModeResult::Single(Some(item)) => {
+        is_single = true;
         actions = vec![item.actions.clone()];
 
         let single_card = container(
@@ -795,12 +905,25 @@ impl DesktopItem for Spotlight {
         body = container(single_card).into();
       }
       ModeResult::Single(None) => {
+        is_single = true;
         body = container(config.text("No result", &["spotlight", "text-hint"]))
           .padding(row_padding)
           .into();
       }
       ModeResult::List(items) => {
         let max_idx = items.len();
+        let clamped_selected = if max_idx == 0 {
+          0
+        } else {
+          selected.min(max_idx - 1)
+        };
+        if clamped_selected != selected {
+          selected = clamped_selected;
+          action_index = 0;
+          let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+          inner.selected_index = clamped_selected;
+          inner.action_index = 0;
+        }
         actions = items
           .iter()
           .map(|item| action_defs(item, display))
@@ -817,7 +940,9 @@ impl DesktopItem for Spotlight {
           }
           render_end = (render_start + page).min(max_idx);
         }
-        if let Ok(mut inner) = self.inner.lock() {
+        list_render_end = render_end;
+        {
+          let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
           inner.visible_start_idx = render_start;
           inner.visible_end_idx = render_end;
         }
@@ -1095,32 +1220,6 @@ impl DesktopItem for Spotlight {
     let inner_ref = self.inner.clone();
     let result_count = actions.len();
 
-    {
-      let mut s = inner_ref.lock().unwrap();
-      if modes.allow_triggers.contains(&s.current_mode) {
-        let mut triggered = None;
-
-        for trigger in &modes.triggers {
-          if (trigger.check)(&s.search) {
-            triggered = Some(trigger.target_mode.clone());
-            break;
-          }
-        }
-
-        if let Some(triggered) = triggered {
-          if s.current_mode != triggered {
-            s.current_mode = triggered;
-            s.display_index = 0;
-            s.expanded = None;
-          }
-        } else if s.current_mode != s.base_mode {
-          s.current_mode = s.base_mode.clone();
-          s.display_index = 0;
-          s.expanded = None;
-        }
-      }
-    }
-
     EventWrapper::new(
       main_container.into(),
       move |event, layout, cursor| match event {
@@ -1132,23 +1231,12 @@ impl DesktopItem for Spotlight {
         }) => {
           match key.as_ref() {
             keyboard::Key::Named(keyboard::key::Named::Escape) => {
-              let mut s = inner_ref.lock().unwrap();
-              s.should_close = true;
-              s.pending_action = None;
-              s.current_mode = "applications".into();
-              s.base_mode = "applications".into();
-              s.search.clear();
-              s.selected_index = 0;
-              s.action_index = 0;
-              s.display_index = 0;
-              s.requested_style = None;
-              s.expanded = None;
-              s.visible_start_idx = 0;
-              s.visible_end_idx = WINDOW_LEN;
+              let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
+              s.request_close();
               return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
             }
             keyboard::Key::Named(keyboard::key::Named::Enter) => {
-              let mut s = inner_ref.lock().unwrap();
+              let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
               if s.selected_index < actions.len() {
                 let defs = &actions[s.selected_index];
                 if let Some(def) = defs.get(s.action_index) {
@@ -1168,13 +1256,15 @@ impl DesktopItem for Spotlight {
             }
             keyboard::Key::Named(keyboard::key::Named::Tab) => {
               if modifiers.control() && allowed.len() > 1 {
-                let mut s = inner_ref.lock().unwrap();
+                let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
                 s.display_index = (s.display_index + 1) % allowed.len();
                 s.action_index = 0;
                 s.expanded = None;
+                s.visible_start_idx = 0;
+                s.visible_end_idx = allowed[s.display_index].page();
                 return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
               }
-              let mut s = inner_ref.lock().unwrap();
+              let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
               if s.selected_index < actions.len() {
                 let defs = &actions[s.selected_index];
                 if defs.len() > 1 {
@@ -1184,7 +1274,7 @@ impl DesktopItem for Spotlight {
               return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
             }
             keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-              let mut s = inner_ref.lock().unwrap();
+              let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
               if s.selected_index == 0 {
                 return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
               }
@@ -1202,7 +1292,7 @@ impl DesktopItem for Spotlight {
               return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
             }
             keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-              let mut s = inner_ref.lock().unwrap();
+              let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
               if s.selected_index + 1 >= result_count {
                 return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
               }
@@ -1220,10 +1310,12 @@ impl DesktopItem for Spotlight {
               return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
             }
             keyboard::Key::Named(keyboard::key::Named::Backspace) => {
-              let mut s = inner_ref.lock().unwrap();
+              let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
               s.search.pop();
               s.selected_index = 0;
               s.action_index = 0;
+              s.visible_start_idx = 0;
+              s.visible_end_idx = page;
 
               return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
             }
@@ -1231,10 +1323,12 @@ impl DesktopItem for Spotlight {
               if let Some(txt) = text {
                 let ch = txt.as_str();
                 if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                  let mut s = inner_ref.lock().unwrap();
+                  let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
                   s.search.push_str(ch);
                   s.selected_index = 0;
                   s.action_index = 0;
+                  s.visible_start_idx = 0;
+                  s.visible_end_idx = page;
 
                   return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
                 }
@@ -1247,19 +1341,8 @@ impl DesktopItem for Spotlight {
           if let Some(center_layout) = layout.children().next() {
             if let Some(col_layout) = center_layout.children().next() {
               if !cursor.is_over(col_layout.bounds()) {
-                let mut s = inner_ref.lock().unwrap();
-                s.should_close = true;
-                s.pending_action = None;
-                s.current_mode = "applications".into();
-                s.base_mode = "applications".into();
-                s.search.clear();
-                s.selected_index = 0;
-                s.action_index = 0;
-                s.display_index = 0;
-                s.requested_style = None;
-                s.expanded = None;
-                s.visible_start_idx = 0;
-                s.visible_end_idx = WINDOW_LEN;
+                let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
+                s.request_close();
                 return Some(ItemMessage::Effect(id, ItemEffect::Redraw));
               }
 
@@ -1267,23 +1350,37 @@ impl DesktopItem for Spotlight {
               let _ = col_children.next();
               if let Some(body_layout) = col_children.next() {
                 let start = {
-                  let s = inner_ref.lock().unwrap();
+                  let s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
                   s.visible_start_idx
                 };
                 if let Some(pos) = cursor.position() {
                   let bounds = body_layout.bounds();
                   if cursor.is_over(bounds) {
-                    let columns = display.columns();
-                    let tile_width =
-                      ((bounds.width - spacing * (columns as f32 - 1.0)) / columns as f32).max(1.0);
-                    let step_x = tile_width + spacing;
-                    let step_y = display.tile_height() + spacing;
-                    let column = ((pos.x - bounds.x) / step_x).floor().max(0.0) as usize;
-                    let row = ((pos.y - bounds.y) / step_y).floor().max(0.0) as usize;
-                    let idx = start + row * columns + column;
-                    if column < columns && idx < actions.len() {
-                      let mut s = inner_ref.lock().unwrap();
-                      if let Some(def) = actions[idx].get(s.action_index) {
+                    let hit = if is_single {
+                      (!actions.is_empty()).then_some(0)
+                    } else {
+                      hit_test_grid(
+                        pos.x - bounds.x,
+                        pos.y - bounds.y,
+                        bounds.width,
+                        spacing,
+                        display.columns(),
+                        display.tile_height(),
+                        start,
+                        list_render_end,
+                      )
+                    };
+                    if let Some(idx) = hit
+                      && idx < actions.len()
+                    {
+                      let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
+                      let action_idx = if idx == s.selected_index {
+                        s.action_index
+                      } else {
+                        0
+                      };
+                      if let Some(def) = actions[idx].get(action_idx).or_else(|| actions[idx].first())
+                      {
                         match &def.action {
                           SpotlightAction::Expand(path) => s.expanded = Some(path.clone()),
                           action => {
@@ -1391,7 +1488,7 @@ fn expanded_view<'a>(
   EventWrapper::new(view.into(), move |event, _, _| match event {
     Event::Keyboard(keyboard::Event::KeyPressed { .. })
     | Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => {
-      let mut s = inner_ref.lock().unwrap();
+      let mut s = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
       s.expanded = None;
       Some(ItemMessage::Effect(id, ItemEffect::Redraw))
     }
@@ -1449,7 +1546,10 @@ slowshell_registry::register_resources!(
           cliphist: slowshell_config::child_bool(node, "cliphist").unwrap_or(false),
         })))
       },
-      None => Ok(None),
+      None => {
+        spawn_prefix(None);
+        Ok(None)
+      }
     },
   })),
   app: Custom(|store| {
@@ -1563,5 +1663,35 @@ mod tests {
     }
 
     slowshell_core::commands::commands().unregister("test.spotlight.named");
+  }
+
+  #[test]
+  fn resolve_mode_switches_and_reverts_on_triggers() {
+    let modes = SpotlightModes::default();
+    let apps: Ustr = "applications".into();
+    let clipboard: Ustr = "clipboard".into();
+
+    assert_eq!(modes.resolve_mode(&apps, "/panel 2+2").as_ref(), "commands");
+    assert_eq!(modes.resolve_mode(&apps, "/").as_ref(), "commands");
+    assert_eq!(modes.resolve_mode(&apps, "2+2").as_ref(), "calculator");
+    assert_eq!(modes.resolve_mode(&apps, "").as_ref(), "applications");
+    assert_eq!(modes.resolve_mode(&apps, "firefox").as_ref(), "applications");
+
+    assert_eq!(modes.resolve_mode(&clipboard, "/foo").as_ref(), "clipboard");
+    assert_eq!(modes.resolve_mode(&clipboard, "2+2").as_ref(), "clipboard");
+  }
+
+  #[test]
+  fn hit_test_grid_respects_tile_bounds_and_gaps() {
+    // width=210, spacing=10, columns=2 => tile_width = (210 - 10) / 2 = 100
+    // tile0: x=[0..=100], gap: (100..110), tile1: x=[110..=210]
+    // tile_height=50, row gap: (50..60)
+    assert_eq!(hit_test_grid(10.0, 10.0, 210.0, 10.0, 2, 50.0, 0, 5), Some(0));
+    assert_eq!(hit_test_grid(105.0, 10.0, 210.0, 10.0, 2, 50.0, 0, 5), None);
+    assert_eq!(hit_test_grid(120.0, 10.0, 210.0, 10.0, 2, 50.0, 0, 5), Some(1));
+    assert_eq!(hit_test_grid(10.0, 55.0, 210.0, 10.0, 2, 50.0, 0, 5), None);
+    assert_eq!(hit_test_grid(10.0, 70.0, 210.0, 10.0, 2, 50.0, 0, 5), Some(2));
+    // Past `end` (5) returns None even in valid tile slot
+    assert_eq!(hit_test_grid(120.0, 130.0, 210.0, 10.0, 2, 50.0, 0, 5), None);
   }
 }

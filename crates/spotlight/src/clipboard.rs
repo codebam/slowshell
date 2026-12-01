@@ -19,9 +19,41 @@ struct Row {
   is_image: bool,
 }
 
-type RowsCache = Option<(Instant, Vec<Row>)>;
+type RowsCache = Option<(Instant, u64, Vec<Row>)>;
 
 static ROWS: OnceLock<Mutex<RowsCache>> = OnceLock::new();
+
+pub fn invalidate_cache() {
+  if let Some(cache) = ROWS.get() {
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+  }
+}
+
+fn is_binary_preview(preview: &str) -> bool {
+  preview.starts_with("[[ binary data")
+}
+
+fn is_binary_line(line: &str) -> bool {
+  line
+    .split_once('\t')
+    .is_some_and(|(_, preview)| is_binary_preview(preview))
+}
+
+fn binary_mime(line: &str) -> Option<&'static str> {
+  if !is_binary_line(line) {
+    return None;
+  }
+  let (_, preview) = line.split_once('\t')?;
+  preview
+    .split(|c: char| !c.is_ascii_alphanumeric())
+    .find_map(|token| match token.to_ascii_lowercase().as_str() {
+      "png" => Some("image/png"),
+      "jpg" | "jpeg" => Some("image/jpeg"),
+      "gif" => Some("image/gif"),
+      "webp" => Some("image/webp"),
+      _ => None,
+    })
+}
 
 pub fn search_clipboard(query: &str, _store: &Store) -> Vec<SpotlightItem> {
   let q = query.trim().to_lowercase();
@@ -92,28 +124,55 @@ pub fn search_clipboard(query: &str, _store: &Store) -> Vec<SpotlightItem> {
 }
 
 pub fn copy(line: &str) {
-  let pipeline = if line.contains("[[ binary data") {
-    "cliphist decode | wl-copy -t image/png"
-  } else {
-    "cliphist decode | wl-copy"
-  };
+  invalidate_cache();
+  let line = line.to_string();
+  let mime = binary_mime(&line);
 
-  let Ok(mut child) = Command::new("sh")
-    .arg("-c")
-    .arg(pipeline)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-  else {
-    return;
-  };
+  let _ = std::thread::Builder::new()
+    .name("slowshell-clip-copy".into())
+    .spawn(move || {
+      let Ok(mut decode) = Command::new("cliphist")
+        .arg("decode")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+      else {
+        return;
+      };
 
-  if let Some(mut stdin) = child.stdin.take() {
-    use std::io::Write;
-    let _ = writeln!(stdin, "{line}");
-  }
-  let _ = child.wait();
+      if let Some(mut stdin) = decode.stdin.take() {
+        use std::io::Write;
+        let _ = writeln!(stdin, "{line}");
+      }
+
+      let Ok(decoded) = decode.wait_with_output() else {
+        return;
+      };
+      if !decoded.status.success() {
+        return;
+      }
+
+      let mut wl_copy_cmd = Command::new("wl-copy");
+      if let Some(mime) = mime {
+        wl_copy_cmd.args(["-t", mime]);
+      }
+
+      let Ok(mut wl_copy) = wl_copy_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+      else {
+        return;
+      };
+
+      if let Some(mut stdin) = wl_copy.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&decoded.stdout);
+      }
+      let _ = wl_copy.wait();
+    });
 }
 
 fn rows() -> Vec<Row> {
@@ -121,15 +180,20 @@ fn rows() -> Vec<Row> {
 
   let cache = ROWS.get_or_init(|| Mutex::new(None));
   let now = Instant::now();
+  let current_version = version();
 
-  if let Some((at, rows)) = cache.lock().unwrap().as_ref()
+  if let Some((at, cached_version, rows)) = cache
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .as_ref()
+    && *cached_version == current_version
     && now.duration_since(*at) < TTL
   {
     return rows.clone();
   }
 
   let fresh = load_rows();
-  *cache.lock().unwrap() = Some((now, fresh.clone()));
+  *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, current_version, fresh.clone()));
   fresh
 }
 
@@ -152,7 +216,7 @@ fn load_rows() -> Vec<Row> {
         rows.push(Row {
           line: line.to_string(),
           preview: preview.to_string(),
-          is_image: preview.starts_with("[[ binary data"),
+          is_image: is_binary_preview(preview),
         });
       }
       _ => {}
@@ -171,7 +235,42 @@ pub fn version() -> u64 {
 
 fn db_paths() -> impl Iterator<Item = PathBuf> {
   let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+    .filter(|v| !v.is_empty())
     .map(PathBuf::from)
     .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
   std::iter::once(cache_dir.map(|c| c.join("cliphist").join("db"))).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn binary_line_and_mime_detection() {
+    assert!(!is_binary_line("42\thello [[ binary data 10 KiB png ]]"));
+    assert!(is_binary_line("42\t[[ binary data 10 KiB png 100x100 ]]"));
+    assert_eq!(
+      binary_mime("42\t[[ binary data 10 KiB png 100x100 ]]"),
+      Some("image/png")
+    );
+    assert_eq!(
+      binary_mime("42\t[[ binary data 10 KiB jpeg 100x100 ]]"),
+      Some("image/jpeg")
+    );
+    assert_eq!(
+      binary_mime("42\t[[ binary data 10 KiB jpg 100x100 ]]"),
+      Some("image/jpeg")
+    );
+    assert_eq!(
+      binary_mime("42\t[[ binary data 10 KiB gif 100x100 ]]"),
+      Some("image/gif")
+    );
+    assert_eq!(
+      binary_mime("42\t[[ binary data 10 KiB webp 100x100 ]]"),
+      Some("image/webp")
+    );
+    assert_eq!(binary_mime("42\t[[ binary data 10 KiB bmp 100x100 ]]"), None);
+    assert_eq!(binary_mime("42\t[[ binary data 10 KiB png ]]"), Some("image/png"));
+    assert_eq!(binary_mime("42\tplain text png"), None);
+  }
 }

@@ -49,16 +49,50 @@ pub fn search_commands(query: &str, _store: &Store) -> Vec<SpotlightItem> {
 }
 
 pub fn command_args(query: &str, name: &str) -> Vec<Ustr> {
-  let trimmed = query.trim_start();
+  let trimmed = query.trim_start().trim_start_matches('/').trim_start();
+  if trimmed.is_empty() {
+    return Vec::new();
+  }
 
-  let rest = if let Some(rest) = trimmed.strip_prefix(name) {
+  let rest = if let Some(rest) = trimmed.strip_prefix(name)
+    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+  {
     rest
+  } else if name.to_lowercase().starts_with(&trimmed.to_lowercase()) {
+    return Vec::new();
   } else {
     match trimmed.split_once(char::is_whitespace) {
-      Some((head, tail)) if !head.is_empty() && name.starts_with(head) => tail,
-      _ => trimmed,
+      Some((head, tail))
+        if !head.is_empty() && name.to_lowercase().starts_with(&head.to_lowercase()) =>
+      {
+        tail
+      }
+      _ => return Vec::new(),
     }
   };
 
   slowshell_core::types::split_args(rest.trim_start()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn command_args_strips_slash_and_prefix_safely() {
+    assert_eq!(
+      command_args("/panel.show top", "panel.show"),
+      vec![Ustr::from("top")]
+    );
+    assert_eq!(
+      command_args("panel.show top", "panel.show"),
+      vec![Ustr::from("top")]
+    );
+    assert!(command_args("/panel", "panel.show").is_empty());
+    assert_eq!(
+      command_args("/panel.sh arg1 \"arg 2\"", "panel.show"),
+      vec![Ustr::from("arg1"), Ustr::from("arg 2")]
+    );
+    assert!(command_args("panel.show_extra foo", "panel.show").is_empty());
+  }
 }
