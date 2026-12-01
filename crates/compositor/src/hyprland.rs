@@ -249,13 +249,19 @@ impl HyprlandCompositor {
       }
 
       Event::ActiveWindowChanged(Some(window)) => {
-        self.urgent.remove(&window.address);
-        CompositorEvent::WINDOWS | CompositorEvent::FOCUS
+        let mut mask = CompositorEvent::WINDOWS | CompositorEvent::FOCUS;
+        if self.urgent.remove(&window.address) {
+          mask |= CompositorEvent::WORKSPACES;
+        }
+        mask
       }
 
       Event::WindowClosed(address) => {
-        self.urgent.remove(address);
-        CompositorEvent::WINDOWS | CompositorEvent::FOCUS
+        let mut mask = CompositorEvent::WINDOWS | CompositorEvent::FOCUS;
+        if self.urgent.remove(address) {
+          mask |= CompositorEvent::WORKSPACES;
+        }
+        mask
       }
 
       _ => event_mask(event),

@@ -34,7 +34,7 @@ use crate::{Compositor, CompositorCommand, CompositorState};
 fn parse_u32_array(data: &[u8]) -> Vec<u32> {
   data
     .chunks_exact(4)
-    .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+    .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
     .collect()
 }
 
@@ -53,6 +53,7 @@ fn workspace_entry_idx(name: &str, coordinates: &[u32]) -> u8 {
 }
 
 struct OutputEntry {
+  global_name: u32,
   proxy: WlOutput,
   name: String,
   width: u32,
@@ -235,49 +236,68 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
     registry: &WlRegistry,
     event: wl_registry::Event,
     _data: &(),
-    _conn: &Connection,
+    conn: &Connection,
     qhandle: &QueueHandle<Self>,
   ) {
-    let wl_registry::Event::Global {
-      name,
-      interface,
-      version,
-    } = event
-    else {
-      return;
-    };
+    match event {
+      wl_registry::Event::Global {
+        name,
+        interface,
+        version,
+      } => match interface.as_str() {
+        "wl_output" => {
+          let proxy = registry.bind::<WlOutput, _, _>(name, version.min(4), qhandle, ());
+          state.outputs.push(OutputEntry {
+            global_name: name,
+            proxy,
+            name: format!("WL-{name}"),
+            width: 0,
+            height: 0,
+            scale: 1.0,
+          });
+          state.touch(CompositorEvent::MONITORS);
+        }
 
-    match interface.as_str() {
-      "wl_output" => {
-        let proxy = registry.bind::<WlOutput, _, _>(name, version.min(4), qhandle, ());
-        state.outputs.push(OutputEntry {
-          proxy,
-          name: format!("WL-{name}"),
-          width: 0,
-          height: 0,
-          scale: 1.0,
-        });
-        state.touch(CompositorEvent::MONITORS);
-      }
+        "wl_seat" => {
+          state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(1), qhandle, ()));
+        }
 
-      "wl_seat" => {
-        state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(1), qhandle, ()));
-      }
+        "ext_workspace_manager_v1" => {
+          state.manager =
+            Some(registry.bind::<ExtWorkspaceManagerV1, _, _>(name, version.min(1), qhandle, ()));
+          state.touch(CompositorEvent::WORKSPACES | CompositorEvent::MONITORS);
+        }
 
-      "ext_workspace_manager_v1" => {
-        state.manager =
-          Some(registry.bind::<ExtWorkspaceManagerV1, _, _>(name, version.min(1), qhandle, ()));
-        state.touch(CompositorEvent::WORKSPACES | CompositorEvent::MONITORS);
-      }
+        "zwlr_foreign_toplevel_manager_v1" => {
+          state.toplevel_manager = Some(registry.bind::<ZwlrForeignToplevelManagerV1, _, _>(
+            name,
+            version.min(3),
+            qhandle,
+            (),
+          ));
+          state.touch(CompositorEvent::WINDOWS | CompositorEvent::FOCUS);
+        }
 
-      "zwlr_foreign_toplevel_manager_v1" => {
-        state.toplevel_manager = Some(registry.bind::<ZwlrForeignToplevelManagerV1, _, _>(
-          name,
-          version.min(3),
-          qhandle,
-          (),
-        ));
-        state.touch(CompositorEvent::WINDOWS | CompositorEvent::FOCUS);
+        _ => {}
+      },
+
+      wl_registry::Event::GlobalRemove { name } => {
+        if let Some(pos) = state
+          .outputs
+          .iter()
+          .position(|output| output.global_name == name)
+        {
+          let entry = state.outputs.remove(pos);
+          let output_id = entry.proxy.id();
+          if entry.proxy.version() >= 3 {
+            entry.proxy.release();
+            let _ = conn.flush();
+          }
+          for group in &mut state.groups {
+            group.outputs.retain(|id| *id != output_id);
+          }
+          state.touch(CompositorEvent::MONITORS | CompositorEvent::WORKSPACES);
+        }
       }
 
       _ => {}
@@ -388,7 +408,7 @@ impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for WaylandState {
     proxy: &ExtWorkspaceGroupHandleV1,
     event: ext_workspace_group_handle_v1::Event,
     _data: &(),
-    _conn: &Connection,
+    conn: &Connection,
     _qhandle: &QueueHandle<Self>,
   ) {
     let group_id = proxy.id();
@@ -400,7 +420,9 @@ impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for WaylandState {
           .iter_mut()
           .find(|group| group.proxy.id() == group_id)
         {
-          group.outputs.push(output.id());
+          if !group.outputs.contains(&output.id()) {
+            group.outputs.push(output.id());
+          }
           state.touch(CompositorEvent::MONITORS | CompositorEvent::WORKSPACES);
         }
       }
@@ -424,14 +446,23 @@ impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for WaylandState {
       }
 
       ext_workspace_group_handle_v1::Event::WorkspaceLeave { workspace } => {
-        if let Some(entry) = state.find_workspace(&workspace) {
+        if let Some(entry) = state.find_workspace(&workspace)
+          && entry.group.as_ref() == Some(&group_id)
+        {
           entry.group = None;
           state.touch(CompositorEvent::WORKSPACES | CompositorEvent::MONITORS);
         }
       }
 
       ext_workspace_group_handle_v1::Event::Removed => {
+        for entry in &mut state.workspaces {
+          if entry.group.as_ref() == Some(&group_id) {
+            entry.group = None;
+          }
+        }
         state.groups.retain(|group| group.proxy.id() != group_id);
+        proxy.destroy();
+        let _ = conn.flush();
         state.touch(CompositorEvent::WORKSPACES | CompositorEvent::MONITORS);
       }
 
@@ -446,7 +477,7 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for WaylandState {
     proxy: &ExtWorkspaceHandleV1,
     event: ext_workspace_handle_v1::Event,
     _data: &(),
-    _conn: &Connection,
+    conn: &Connection,
     _qhandle: &QueueHandle<Self>,
   ) {
     match event {
@@ -481,6 +512,8 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for WaylandState {
         state
           .workspaces
           .retain(|entry| entry.proxy.id() != proxy.id());
+        proxy.destroy();
+        let _ = conn.flush();
         state.touch(CompositorEvent::WORKSPACES | CompositorEvent::MONITORS);
       }
 
@@ -531,7 +564,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
     proxy: &ZwlrForeignToplevelHandleV1,
     event: zwlr_foreign_toplevel_handle_v1::Event,
     _data: &(),
-    _conn: &Connection,
+    conn: &Connection,
     _qhandle: &QueueHandle<Self>,
   ) {
     match event {
@@ -560,6 +593,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
         state
           .toplevels
           .retain(|entry| entry.proxy.id() != proxy.id());
+        proxy.destroy();
+        let _ = conn.flush();
         state.touch(CompositorEvent::WINDOWS | CompositorEvent::FOCUS);
       }
 
@@ -742,6 +777,7 @@ impl Compositor for FallbackCompositor {
       };
 
       match guard.read() {
+        Ok(0) => break,
         Ok(_) => {}
         Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
         Err(WaylandError::Io(e)) => return Err(e).into_diagnostic(),
