@@ -526,6 +526,31 @@ impl ForegroundServices {
       }
     }
   }
+
+  pub fn update_from_arc(
+    services: &Arc<Mutex<ForegroundServices>>,
+    store: &mut Store,
+    action: &ListenerAction,
+  ) {
+    let mut active = {
+      let Ok(mut guard) = services.lock() else {
+        return;
+      };
+      std::mem::take(&mut guard.active)
+    };
+
+    for service in active.values_mut() {
+      if service.update(store, action) {
+        break;
+      }
+    }
+
+    if let Ok(mut guard) = services.lock() {
+      for (name, svc) in active {
+        guard.active.entry(name).or_insert(svc);
+      }
+    }
+  }
 }
 
 #[derive(Clone)]

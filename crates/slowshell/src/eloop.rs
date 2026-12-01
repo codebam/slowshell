@@ -7,7 +7,7 @@ use std::{
 
 use futures_channel::mpsc::UnboundedSender;
 use miette::{IntoDiagnostic, Result};
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::fcntl::OFlag;
 use nix::sys::{
   epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
   time::TimeSpec,
@@ -46,7 +46,7 @@ impl EventLoop {
 
     timer_fd
       .set(
-        Expiration::Interval(TimeSpec::from(Duration::from_secs(interval_secs))),
+        Expiration::Interval(TimeSpec::from(Duration::from_secs(interval_secs.max(1)))),
         TimerSetTimeFlags::empty(),
       )
       .into_diagnostic()?;
@@ -55,8 +55,8 @@ impl EventLoop {
       .add(timer_fd.as_fd(), EpollEvent::new(EpollFlags::EPOLLIN, 0))
       .into_diagnostic()?;
 
-    let (wake_read, wake_write) = nix::unistd::pipe().into_diagnostic()?;
-    fcntl(&wake_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).into_diagnostic()?;
+    let (wake_read, wake_write) =
+      nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).into_diagnostic()?;
     epoll
       .add(&wake_read, EpollEvent::new(EpollFlags::EPOLLIN, 1))
       .into_diagnostic()?;
@@ -110,7 +110,11 @@ impl EventLoop {
           EpollEvent::new(self.listeners.flags(fd), fd as u64 + 100),
         ) {
           Ok(_) | Err(nix::Error::EEXIST) => self.listeners.watch(fd),
-          Err(e) => eprintln!("epoll add fd {fd}: {e}"),
+          Err(e) => {
+            eprintln!("epoll add fd {fd}: {e}");
+            self.oneshot_fds.remove(&fd);
+            self.listeners.terminate(fd);
+          }
         }
       }
 
@@ -178,8 +182,11 @@ impl EventLoop {
         d if d >= 100 => {
           let fd = (d - 100) as i32;
           let flags = event.events();
+          let closing =
+            flags.contains(EpollFlags::EPOLLHUP) || flags.contains(EpollFlags::EPOLLERR);
 
-          if flags.contains(EpollFlags::EPOLLHUP) || flags.contains(EpollFlags::EPOLLERR) {
+          if closing && (!flags.contains(EpollFlags::EPOLLIN) || flags.contains(EpollFlags::EPOLLERR))
+          {
             self.oneshot_fds.remove(&fd);
             self.listeners.terminate(fd);
             continue;
@@ -205,7 +212,8 @@ impl EventLoop {
             let _ = nix::unistd::read(unsafe { BorrowedFd::borrow_raw(fd) }, &mut buf);
           }
 
-          if self.oneshot_fds.remove(&fd) {
+          if closing || self.oneshot_fds.remove(&fd) {
+            self.oneshot_fds.remove(&fd);
             self.listeners.terminate(fd);
           }
         }

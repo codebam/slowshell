@@ -255,6 +255,14 @@ impl App {
       }
     }
 
+    #[cfg(feature = "notifications")]
+    {
+      slowshell_services::notifications::ensure(&mut store);
+      if slowshell_services::notifications::running() {
+        foreground_services.lock().unwrap().start("notifications");
+      }
+    }
+
     #[cfg(feature = "panels")]
     items.deployable(Box::new(PanelDeloyer::new(&config)));
 
@@ -384,7 +392,11 @@ impl App {
       other => {
         if let slowshell_core::listeners::ListenerAction::Named(name)
         | slowshell_core::listeners::ListenerAction::Signal { name, .. }
-        | slowshell_core::listeners::ListenerAction::Timer { name, .. } = &other
+        | slowshell_core::listeners::ListenerAction::Timer { name, .. }
+        | slowshell_core::listeners::ListenerAction::Payload {
+          name,
+          payload: None,
+        } = &other
           && name.as_ref() == "config.reload"
         {
           if let Some(fd) = self.config_watcher_fd {
@@ -415,11 +427,7 @@ impl App {
       }
     };
 
-    self
-      .foreground_services
-      .lock()
-      .unwrap()
-      .update(&mut self.store, &action);
+    ForegroundServices::update_from_arc(&self.foreground_services, &mut self.store, &action);
     tasks.push(
       self
         .items
@@ -473,11 +481,7 @@ impl App {
   }
 
   fn update_items(&mut self, action: &ListenerAction) -> Task<Message> {
-    self
-      .foreground_services
-      .lock()
-      .unwrap()
-      .update(&mut self.store, action);
+    ForegroundServices::update_from_arc(&self.foreground_services, &mut self.store, action);
     let mut tasks = vec![
       self
         .items
@@ -498,7 +502,9 @@ pub fn redraw_scope(message: &Message) -> Scope {
     Message::Item(ItemMessage::Noop) => Scope::None,
     Message::Item(ItemMessage::Effect(_, ItemEffect::None)) => Scope::None,
     Message::Item(ItemMessage::Action(
-      ListenerAction::FocusWorkspace(_) | ListenerAction::FocusWindow(_),
+      ListenerAction::FocusWorkspace(_)
+      | ListenerAction::FocusWindow(_)
+      | ListenerAction::FocusMonitor(_),
     )) => Scope::None,
     Message::Item(ItemMessage::Action(
       ListenerAction::CloseWindow(_) | ListenerAction::KillWindow(_),

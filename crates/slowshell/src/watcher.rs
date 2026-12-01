@@ -1,4 +1,5 @@
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 pub struct ConfigWatcher {
@@ -16,7 +17,7 @@ impl ConfigWatcher {
     }
 
     let path_str = path.as_ref().to_string_lossy();
-    let c_path = match std::ffi::CString::new(path_str.as_bytes()) {
+    let c_path = match std::ffi::CString::new(path.as_ref().as_os_str().as_bytes()) {
       Ok(c) => c,
       Err(e) => {
         unsafe {
@@ -49,6 +50,5 @@ impl ConfigWatcher {
 }
 
 pub fn drain_inotify_fd(fd: i32) {
-  let mut buf = [0u8; 4096];
-  while unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) } > 0 {}
+  slowshell_core::listeners::drain_fd(fd);
 }

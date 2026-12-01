@@ -15,9 +15,10 @@ use crate::app;
 
 pub fn pid_path() -> Option<std::path::PathBuf> {
   std::env::var("XDG_RUNTIME_DIR")
+    .ok()
+    .filter(|s| !s.is_empty())
     .map(std::path::PathBuf::from)
     .map(|p| p.join("slowshell.pid"))
-    .ok()
 }
 
 pub struct Loaded {

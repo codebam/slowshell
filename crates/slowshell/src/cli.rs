@@ -75,6 +75,7 @@ pub fn cli() -> miette::Result<()> {
       crate::daemon::daemon()?;
     }
     Commands::Start => {
+      let path = pid_path().ok_or_else(|| miette::miette!("XDG_RUNTIME_DIR env not set."))?;
       let exe = std::env::current_exe()
         .into_diagnostic()
         .wrap_err("Current exe could not be determined")?;
@@ -99,8 +100,6 @@ pub fn cli() -> miette::Result<()> {
         .into_diagnostic()
         .wrap_err("Failed to spawn background daemon")?;
 
-      let path = pid_path().ok_or_else(|| miette::miette!("XDG_RUNTIME_DIR env not set."))?;
-
       std::fs::write(&path, child.id().to_string())
         .into_diagnostic()
         .wrap_err_with(|| format!("Failed to write PID file to {:?}", path))?;
@@ -122,6 +121,10 @@ pub fn cli() -> miette::Result<()> {
         .parse()
         .into_diagnostic()
         .wrap_err_with(|| format!("Invalid PID in {:?}", path))?;
+
+      if pid <= 1 {
+        miette::bail!("Invalid daemon PID {} in {:?}", pid, path);
+      }
 
       unsafe {
         if libc::kill(-pid, libc::SIGTERM) == 0 {
