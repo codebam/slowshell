@@ -105,7 +105,7 @@ async fn audio_loop(
     .await
     .into_diagnostic()?;
 
-  refresh_audio_wpctl(shared);
+  refresh_audio_wpctl_async(shared).await;
   refresh_mpris(&session_conn, &dbus_proxy, shared).await.ok();
   bump(shared, notify);
 
@@ -114,33 +114,67 @@ async fn audio_loop(
     .await
     .into_diagnostic()?;
 
+  struct PactlGuard {
+    pid: Arc<std::sync::Mutex<Option<i32>>>,
+  }
+
+  impl Drop for PactlGuard {
+    fn drop(&mut self) {
+      if let Ok(mut slot) = self.pid.lock()
+        && let Some(pid) = slot.take()
+        && pid > 0
+      {
+        unsafe {
+          libc::kill(pid, libc::SIGKILL);
+        }
+      }
+    }
+  }
+
   let (pactl_tx, mut pactl_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+  let pactl_pid = Arc::new(std::sync::Mutex::new(None));
+  let pactl_missing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let _pactl_guard = PactlGuard {
+    pid: pactl_pid.clone(),
+  };
+  let pactl_missing_thread = pactl_missing.clone();
   std::thread::Builder::new()
     .name("slowshell-pactl-sub".into())
     .spawn(move || {
-      let Ok(mut child) = std::process::Command::new("pactl")
+      let mut child = match std::process::Command::new("pactl")
         .arg("subscribe")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-      else {
-        return;
+      {
+        Ok(child) => child,
+        Err(e) => {
+          if e.kind() == std::io::ErrorKind::NotFound {
+            pactl_missing_thread.store(true, Ordering::Relaxed);
+          }
+          return;
+        }
       };
+
+      if let Ok(mut slot) = pactl_pid.lock() {
+        *slot = i32::try_from(child.id()).ok();
+      }
 
       if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
           match line {
             Ok(l) => {
-              if l.contains("sink") || l.contains("server") {
-                if pactl_tx.send(()).is_err() {
-                  break;
-                }
+              if (l.contains("sink") || l.contains("server")) && pactl_tx.send(()).is_err() {
+                break;
               }
             }
             Err(_) => break,
           }
         }
+      }
+      if let Ok(mut slot) = pactl_pid.lock() {
+        *slot = None;
       }
       let _ = child.kill();
       let _ = child.wait();
@@ -168,10 +202,12 @@ async fn audio_loop(
     tokio::time::Instant::now() + Duration::from_secs(30),
     Duration::from_secs(30),
   );
+  let mut pactl_open = true;
 
   loop {
     tokio::select! {
-      Some(cmd) = cmd_rx.recv() => {
+      cmd = cmd_rx.recv() => {
+        let Some(cmd) = cmd else { return Ok(()) };
         let select_player = matches!(cmd, AudioCmd::SelectPlayer(_));
         handle_cmd(&session_conn, shared, cmd).await;
 
@@ -179,22 +215,43 @@ async fn audio_loop(
           refresh_mpris(&session_conn, &dbus_proxy, shared).await.ok();
         }
 
-        refresh_audio_wpctl(shared);
+        refresh_audio_wpctl_async(shared).await;
         bump(shared, notify);
       }
 
-      Some(()) = pactl_rx.recv() => {
-        if refresh_audio_wpctl(shared) {
+      ev = pactl_rx.recv(), if pactl_open => {
+        match ev {
+          Some(()) => {
+            if refresh_audio_wpctl_async(shared).await {
+              bump(shared, notify);
+            }
+          }
+          None => {
+            if pactl_missing.load(Ordering::Relaxed) {
+              pactl_open = false;
+            } else {
+              return Err(miette::miette!("pactl subscribe stream ended"));
+            }
+          }
+        }
+      }
+
+      ev = name_owner_changed.next() => {
+        let Some(sig) = ev else {
+          return Err(miette::miette!("DBus NameOwnerChanged stream ended"));
+        };
+        if let Ok(args) = sig.args()
+          && args.name().starts_with("org.mpris.MediaPlayer2.")
+          && refresh_mpris(&session_conn, &dbus_proxy, shared).await.unwrap_or(false)
+        {
           bump(shared, notify);
         }
       }
 
-      Some(_) = name_owner_changed.next() => {
-        refresh_mpris(&session_conn, &dbus_proxy, shared).await.ok();
-        bump(shared, notify);
-      }
-
-      Some(_) = mpris_props.next() => {
+      ev = mpris_props.next() => {
+        if ev.is_none() {
+          return Err(miette::miette!("MPRIS PropertiesChanged stream ended"));
+        }
         let mpris_changed = refresh_mpris(&session_conn, &dbus_proxy, shared).await.unwrap_or(false);
         if mpris_changed {
           bump(shared, notify);
@@ -232,6 +289,25 @@ fn query_default_volume_fallback() -> Option<(f32, bool)> {
   None
 }
 
+async fn refresh_audio_wpctl_async(shared: &SharedAudioState) -> bool {
+  let shared = shared.clone();
+  tokio::task::spawn_blocking(move || refresh_audio_wpctl(&shared))
+    .await
+    .unwrap_or(false)
+}
+
+fn sinks_changed(old: &[AudioSink], new: &[AudioSink]) -> bool {
+  old.len() != new.len()
+    || old.iter().zip(new.iter()).any(|(a, b)| {
+      a.id != b.id
+        || a.name != b.name
+        || a.description != b.description
+        || (a.volume - b.volume).abs() > 0.005
+        || a.muted != b.muted
+        || a.is_default != b.is_default
+    })
+}
+
 fn refresh_audio_wpctl(shared: &SharedAudioState) -> bool {
   let output = match std::process::Command::new("wpctl").arg("status").output() {
     Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -239,6 +315,7 @@ fn refresh_audio_wpctl(shared: &SharedAudioState) -> bool {
   };
 
   let mut sinks = Vec::new();
+  let mut in_audio = false;
   let mut in_sinks = false;
   let mut default_vol = 1.0;
   let mut default_muted = false;
@@ -252,7 +329,17 @@ fn refresh_audio_wpctl(shared: &SharedAudioState) -> bool {
       .collect();
     let trimmed = clean_line.trim();
 
-    if trimmed.starts_with("Sinks:") {
+    if trimmed == "Audio" {
+      in_audio = true;
+      in_sinks = false;
+      continue;
+    } else if trimmed == "Video" || trimmed == "Settings" {
+      in_audio = false;
+      in_sinks = false;
+      continue;
+    }
+
+    if in_audio && trimmed.starts_with("Sinks:") {
       in_sinks = true;
       continue;
     } else if in_sinks
@@ -274,7 +361,7 @@ fn refresh_audio_wpctl(shared: &SharedAudioState) -> bool {
           let mut volume = 1.0;
           let mut muted = false;
 
-          if let Some(bracket_start) = description.find('[') {
+          if let Some(bracket_start) = description.rfind('[') {
             let meta = &description[bracket_start..];
             if meta.contains("MUTED") {
               muted = true;
@@ -322,7 +409,7 @@ fn refresh_audio_wpctl(shared: &SharedAudioState) -> bool {
   let mut guard = shared.state.lock().unwrap();
   let changed = (guard.volume - default_vol).abs() > 0.005
     || guard.muted != default_muted
-    || guard.sinks.len() != sinks.len()
+    || sinks_changed(&guard.sinks, &sinks)
     || guard.default_sink_name != default_name;
 
   let state = Arc::make_mut(&mut guard);
@@ -531,15 +618,18 @@ async fn handle_cmd(conn: &zbus::Connection, shared: &SharedAudioState, cmd: Aud
   match cmd {
     AudioCmd::SetVolume(vol) => {
       let clamped = vol.clamp(0.0, 1.5);
-      let _ = std::process::Command::new("wpctl")
-        .args([
-          "set-volume",
-          "-l",
-          "1.5",
-          "@DEFAULT_AUDIO_SINK@",
-          &format!("{clamped:.2}"),
-        ])
-        .status();
+      let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::process::Command::new("wpctl")
+          .args([
+            "set-volume",
+            "-l",
+            "1.5",
+            "@DEFAULT_AUDIO_SINK@",
+            &format!("{clamped:.2}"),
+          ])
+          .status();
+      })
+      .await;
     }
     AudioCmd::StepVolume(delta) => {
       let step_str = if delta >= 0.0 {
@@ -547,19 +637,28 @@ async fn handle_cmd(conn: &zbus::Connection, shared: &SharedAudioState, cmd: Aud
       } else {
         format!("{}%-", (delta * 100.0).round().abs() as u32)
       };
-      let _ = std::process::Command::new("wpctl")
-        .args(["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", &step_str])
-        .status();
+      let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::process::Command::new("wpctl")
+          .args(["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", &step_str])
+          .status();
+      })
+      .await;
     }
     AudioCmd::ToggleMute => {
-      let _ = std::process::Command::new("wpctl")
-        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-        .status();
+      let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::process::Command::new("wpctl")
+          .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+          .status();
+      })
+      .await;
     }
     AudioCmd::SetDefaultSink(id) => {
-      let _ = std::process::Command::new("wpctl")
-        .args(["set-default", &id.to_string()])
-        .status();
+      let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::process::Command::new("wpctl")
+          .args(["set-default", &id.to_string()])
+          .status();
+      })
+      .await;
     }
     AudioCmd::PlayPause => {
       let bus_name = shared
