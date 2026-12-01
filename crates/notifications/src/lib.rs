@@ -2,7 +2,7 @@ use std::{
   any::TypeId,
   cell::RefCell,
   collections::HashMap,
-  sync::{Arc, atomic::Ordering},
+  sync::atomic::Ordering,
 };
 
 use iced::{
@@ -13,7 +13,7 @@ use iced_exwlshell::reexport::{
   Anchor, IcedId, KeyboardInteractivity, Layer, LayerSize, NewLayerShellSettings,
 };
 use slowshell_commons::notifications::{
-  NOTIF_CHANGED, NotificationCmd, NotificationItem, NotificationPayload, NotificationSettings,
+  NOTIF_CHANGED, NotificationItem, NotificationPayload, NotificationSettings,
   SharedNotificationState, reply_action_key,
 };
 use slowshell_config::{Config, ConfigParser};
@@ -55,7 +55,7 @@ fn build_cached(item: &NotificationItem, id: IcedId) -> CachedMessages {
     id,
     ItemEffect::Redraw,
     ListenerAction::Payload {
-      name: "notifications.dismiss".to_ustr(),
+      name: "notifications.dismiss_popup".to_ustr(),
       payload: Some(PayloadBox::new(NotificationPayload {
         id: notif_id,
         ..Default::default()
@@ -106,7 +106,7 @@ impl NotificationManager {
     };
 
     let popups: Vec<NotificationItem> = {
-      let state = shared.state.lock().unwrap();
+      let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
       state
         .popups
         .iter()
@@ -147,7 +147,7 @@ impl DesktopItem for NotificationManager {
       exclusive_zone: Some(0),
       size: LayerSize::px(360, 600),
       margin: Some((12, 12, 12, 12)),
-      keyboard_interactivity: KeyboardInteractivity::None,
+      keyboard_interactivity: KeyboardInteractivity::OnDemand,
       events_transparent: false,
       namespace: Some("slowshell-notifications".into()),
       ..Default::default()
@@ -169,10 +169,6 @@ impl DesktopItem for NotificationManager {
   fn init_events(&self) -> Vec<EventFilter> {
     vec![
       EventFilter::Named(NOTIF_CHANGED.into()),
-      EventFilter::Payload("notifications.dismiss".into()),
-      EventFilter::Payload("notifications.invoke".into()),
-      EventFilter::Payload("notifications.reply".into()),
-      EventFilter::Payload("notifications.set_reply".into()),
       EventFilter::Payload("notifications.closed".into()),
     ]
   }
@@ -184,68 +180,20 @@ impl DesktopItem for NotificationManager {
     event: &ListenerAction,
   ) -> miette::Result<ItemEffect> {
     match event {
-      ListenerAction::Signal { name, .. } if &**name == NOTIF_CHANGED => Ok(self.on_changed(store)),
+      ListenerAction::Signal { name, fd } if &**name == NOTIF_CHANGED => {
+        slowshell_core::listeners::drain_fd(*fd);
+        Ok(self.on_changed(store))
+      }
 
       ListenerAction::Named(name) if &**name == NOTIF_CHANGED => Ok(self.on_changed(store)),
 
       ListenerAction::Payload { name, .. } if &**name == "notifications.closed" => {
+        if !self.closing || self.last_popups_count > 0 {
+          return Ok(ItemEffect::None);
+        }
         self.closing = false;
         self.last_items.clear();
         Ok(ItemEffect::Hide)
-      }
-
-      ListenerAction::Payload { name, payload } if &**name == "notifications.dismiss" => {
-        if let (Some(shared), Some(payload)) = (store.borrow::<SharedNotificationState>(), payload)
-        {
-          if let Some(notification) = payload.as_this::<NotificationPayload>() {
-            let _ = shared
-              .cmd_tx
-              .send(NotificationCmd::DismissPopup(notification.id));
-          }
-        }
-        Ok(ItemEffect::Redraw)
-      }
-
-      ListenerAction::Payload { name, payload } if &**name == "notifications.invoke" => {
-        if let (Some(shared), Some(payload)) = (store.borrow::<SharedNotificationState>(), payload)
-        {
-          if let Some((id, key)) = payload
-            .as_this::<NotificationPayload>()
-            .and_then(|p| Some((p.id, p.key.clone()?)))
-          {
-            let _ = shared.cmd_tx.send(NotificationCmd::InvokeAction(id, key));
-          }
-        }
-        Ok(ItemEffect::Redraw)
-      }
-
-      ListenerAction::Payload { name, payload } if &**name == "notifications.reply" => {
-        if let (Some(shared), Some(payload)) = (store.borrow::<SharedNotificationState>(), payload)
-        {
-          if let Some((id, key, text)) = payload
-            .as_this::<NotificationPayload>()
-            .and_then(|p| Some((p.id, p.key.clone()?, p.text.clone()?)))
-          {
-            let _ = shared
-              .cmd_tx
-              .send(NotificationCmd::InvokeActionWithText(id, key, text));
-          }
-        }
-        Ok(ItemEffect::Redraw)
-      }
-
-      ListenerAction::Payload { name, payload } if &**name == "notifications.set_reply" => {
-        if let (Some(shared), Some(payload)) = (store.borrow::<SharedNotificationState>(), payload)
-        {
-          if let Some((id, text)) = payload
-            .as_this::<NotificationPayload>()
-            .and_then(|p| Some((p.id, p.text.clone()?)))
-          {
-            let mut ui = shared.ui.lock().unwrap();
-            Arc::make_mut(&mut ui).replies.insert(id, text);
-          }
-        }
-        Ok(ItemEffect::Redraw)
       }
 
       _ => Ok(ItemEffect::None),
@@ -265,8 +213,16 @@ impl DesktopItem for NotificationManager {
 
     let notif_elements: Vec<Element<'a, ItemMessage>> =
       if let Some(shared) = store.borrow::<SharedNotificationState>() {
-        let state = shared.state.lock().unwrap().clone();
-        let ui = shared.ui.lock().unwrap().clone();
+        let state = shared
+          .state
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .clone();
+        let ui = shared
+          .ui
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .clone();
 
         let revision = shared.revision.load(Ordering::Relaxed);
         if revision != cache.revision {
@@ -375,8 +331,9 @@ fn render_popup_item<'a>(
 
   if let Some(reply_key) = reply_key {
     let reply_string = reply_text.to_string();
+    let can_submit = !reply_string.trim().is_empty();
     let reply_key_submit = reply_key.clone();
-    let input = text_input("Reply…", reply_text)
+    let mut input = text_input("Reply…", reply_text)
       .size(11.0)
       .width(Length::Fill)
       .padding(6)
@@ -393,8 +350,9 @@ fn render_popup_item<'a>(
             })),
           },
         )
-      })
-      .on_submit(ItemMessage::EffectAction(
+      });
+    if can_submit {
+      input = input.on_submit(ItemMessage::EffectAction(
         id,
         ItemEffect::Redraw,
         ListenerAction::Payload {
@@ -402,10 +360,11 @@ fn render_popup_item<'a>(
           payload: Some(PayloadBox::new(NotificationPayload {
             id: notif_id,
             key: Some(reply_key_submit),
-            text: Some(reply_string),
+            text: Some(reply_string.clone()),
           })),
         },
       ));
+    }
 
     let submit_icon: Element<'a, ItemMessage> = Icon::new("mail-send-symbolic")
       .size(12)
@@ -420,11 +379,16 @@ fn render_popup_item<'a>(
         payload: Some(PayloadBox::new(NotificationPayload {
           id: notif_id,
           key: Some(reply_key),
-          text: Some(reply_text.to_string()),
+          text: Some(reply_string),
         })),
       },
     );
-    let submit_btn = clickable(submit_icon, move |_, _, _| Some(reply_msg.clone()));
+    let submit_btn = clickable(submit_icon, move |_, _, _| {
+      if !can_submit {
+        return None;
+      }
+      Some(reply_msg.clone())
+    });
 
     content_items.push(
       row![input, Space::new().width(6), submit_btn]
@@ -501,20 +465,21 @@ slowshell_registry::register_resources!(
         slowshell_config::ConfigError::at_node(
           node,
           "missing `enabled` in `notifications` block",
-          Some("put `enabled true` or `enabled false` inside `notifications`"),
+          Some("put `enabled #true` or `enabled #false` inside `notifications`"),
         )
       })?;
       Ok(Some(Box::new(NotificationConfig { enabled })))
     }
   })),
   app: Item(|config, _| {
-    if let Some(notif_mgr) = config.typed::<NotificationConfig>().and_then(|conf| {
-      if !conf.enabled {
-        return None;
-      }
-      Some(Box::new(NotificationManager::new(Anchor::Top | Anchor::Right)) as Box<dyn DesktopItem + Send>)
-    }) {
-      return Ok(vec![notif_mgr]);
+    let enabled = config
+      .typed::<NotificationConfig>()
+      .map(|conf| conf.enabled)
+      .unwrap_or(true);
+    if enabled {
+      return Ok(vec![Box::new(NotificationManager::new(
+        Anchor::Top | Anchor::Right,
+      )) as Box<dyn DesktopItem + Send>]);
     }
     Ok(vec![])
   }),
@@ -535,3 +500,78 @@ slowshell_registry::register_resources!(
     CommandEntry::payload("notifications.clear_all").title("Clear Notifications"),
   ),
 );
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn build_cached_uses_dismiss_popup_action() {
+    let item = NotificationItem {
+      id: 7,
+      app_name: "app".into(),
+      app_icon: None,
+      image: None,
+      summary: "sum".into(),
+      body: "body".into(),
+      actions: Vec::new(),
+      urgency: 1,
+      plugin: None,
+      created_at: std::time::Instant::now(),
+    };
+    let cached = build_cached(&item, IcedId::unique());
+    assert!(matches!(
+      cached.dismiss,
+      ItemMessage::EffectAction(_, ItemEffect::Redraw, ListenerAction::Payload { name, .. })
+        if name.as_ref() == "notifications.dismiss_popup"
+    ));
+  }
+
+  #[test]
+  fn closed_event_ignored_when_not_closing_or_new_popups_exist() {
+    let config = Config::default();
+    let mut store = Store::new();
+    let mut mgr = NotificationManager::new(Anchor::Top | Anchor::Right);
+
+    let effect = mgr
+      .update(
+        &config,
+        &mut store,
+        &ListenerAction::Payload {
+          name: "notifications.closed".into(),
+          payload: None,
+        },
+      )
+      .unwrap();
+    assert_eq!(effect, ItemEffect::None);
+
+    mgr.closing = true;
+    mgr.last_popups_count = 1;
+    let effect = mgr
+      .update(
+        &config,
+        &mut store,
+        &ListenerAction::Payload {
+          name: "notifications.closed".into(),
+          payload: None,
+        },
+      )
+      .unwrap();
+    assert_eq!(effect, ItemEffect::None);
+    assert!(mgr.closing);
+
+    mgr.last_popups_count = 0;
+    let effect = mgr
+      .update(
+        &config,
+        &mut store,
+        &ListenerAction::Payload {
+          name: "notifications.closed".into(),
+          payload: None,
+        },
+      )
+      .unwrap();
+    assert_eq!(effect, ItemEffect::Hide);
+    assert!(!mgr.closing);
+  }
+}
