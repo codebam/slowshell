@@ -1,7 +1,6 @@
 use std::{
   any::Any,
   cell::RefCell,
-  os::fd::{AsRawFd, FromRawFd, OwnedFd},
   sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -355,16 +354,15 @@ pub(crate) fn apply_plugin_calls(
   }
 
   for (fd, action) in calls.fds {
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let raw = owned.as_raw_fd();
-    handle.watch(
-      owned,
+    handle.watch_raw(
+      fd,
+      nix::sys::epoll::EpollFlags::EPOLLIN,
       ListenerAction::Signal {
         name: event_name.clone(),
-        fd: raw,
+        fd,
       },
     );
-    fds.push((raw, action));
+    fds.push((fd, action));
   }
 
   redraw

@@ -12,7 +12,7 @@ use slowshell_plugin_abi::{
 #[derive(Clone, Debug)]
 pub(crate) struct WidgetEvent {
   pub id: String,
-  pub kind: u32,
+  pub kind: WidgetEventKind,
   pub value: String,
   pub scroll: [f32; 2],
 }
@@ -21,7 +21,7 @@ impl WidgetEvent {
   pub fn input(id: String, value: String) -> Self {
     Self {
       id,
-      kind: WidgetEventKind::Input as u32,
+      kind: WidgetEventKind::Input,
       value,
       scroll: [0.0, 0.0],
     }
@@ -30,7 +30,7 @@ impl WidgetEvent {
   pub fn submit(id: String, value: String) -> Self {
     Self {
       id,
-      kind: WidgetEventKind::Submit as u32,
+      kind: WidgetEventKind::Submit,
       value,
       scroll: [0.0, 0.0],
     }
@@ -39,7 +39,7 @@ impl WidgetEvent {
   pub fn custom(id: String, value: String) -> Self {
     Self {
       id,
-      kind: WidgetEventKind::Custom as u32,
+      kind: WidgetEventKind::Custom,
       value,
       scroll: [0.0, 0.0],
     }
@@ -48,7 +48,7 @@ impl WidgetEvent {
   pub fn scroll(id: String, scroll: [f32; 2]) -> Self {
     Self {
       id,
-      kind: WidgetEventKind::Scroll as u32,
+      kind: WidgetEventKind::Scroll,
       value: String::new(),
       scroll,
     }
@@ -57,13 +57,7 @@ impl WidgetEvent {
   pub fn to_abi(&self) -> AbiWidgetEvent {
     AbiWidgetEvent {
       id: RString::from(self.id.as_str()),
-      kind: match self.kind {
-        1 => WidgetEventKind::Input,
-        2 => WidgetEventKind::Submit,
-        3 => WidgetEventKind::Custom,
-        4 => WidgetEventKind::Scroll,
-        _ => WidgetEventKind::Custom,
-      },
+      kind: self.kind,
       value: RString::from(self.value.as_str()),
       scroll: self.scroll,
     }
@@ -222,5 +216,21 @@ pub(crate) fn action_name(action: &ListenerAction) -> RString {
   match action {
     ListenerAction::Payload { name, .. } | ListenerAction::Named(name) => RString::from(&**name),
     _ => RString::new(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn widget_event_preserves_exact_kind() {
+    assert_eq!(WidgetEvent::input("a".into(), "x".into()).to_abi().kind, WidgetEventKind::Input);
+    assert_eq!(WidgetEvent::submit("b".into(), "y".into()).to_abi().kind, WidgetEventKind::Submit);
+    assert_eq!(WidgetEvent::custom("c".into(), "z".into()).to_abi().kind, WidgetEventKind::Custom);
+    assert_eq!(
+      WidgetEvent::scroll("d".into(), [1.0, -1.0]).to_abi().kind,
+      WidgetEventKind::Scroll
+    );
   }
 }
