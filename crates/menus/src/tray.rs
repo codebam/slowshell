@@ -65,6 +65,36 @@ fn tint(color: Color, opacity: f32) -> Color {
   Color::from_rgba(color.r, color.g, color.b, color.a * opacity)
 }
 
+fn strip_mnemonic(label: &str) -> String {
+  let mut out = String::with_capacity(label.len());
+  let mut chars = label.chars().peekable();
+  while let Some(c) = chars.next() {
+    if c == '_' {
+      if chars.peek() == Some(&'_') {
+        chars.next();
+        out.push('_');
+      }
+    } else {
+      out.push(c);
+    }
+  }
+  out
+}
+
+fn resolve_submenu<'a>(root: &'a [MenuItem], nav: &[i32]) -> (&'a [MenuItem], usize) {
+  let mut current = root;
+  let mut depth = 0;
+  for &target_id in nav {
+    if let Some(item) = current.iter().find(|item| item.id == target_id) {
+      current = item.submenu.as_slice();
+      depth += 1;
+    } else {
+      break;
+    }
+  }
+  (current, depth)
+}
+
 fn menu_row<'a>(
   config: &'a Config,
   item: &MenuItem,
@@ -75,8 +105,9 @@ fn menu_row<'a>(
 ) -> Element<'a, ItemMessage> {
   let theme = config.palette();
 
-  let has_submenu = !item.submenu.is_empty();
-  let enabled = has_submenu || item.enabled;
+  let has_submenu =
+    !item.submenu.is_empty() || item.children_display.as_deref() == Some("submenu");
+  let enabled = item.enabled;
 
   let row_spacing = config.sizing(&["menu", "row", "compact"]).gap;
   let checkbox_size = config
@@ -104,11 +135,7 @@ fn menu_row<'a>(
 
   let label = config
     .text(
-      item
-        .label
-        .clone()
-        .map(|l| l.replace("__", "_"))
-        .unwrap_or_default(),
+      item.label.as_deref().map(strip_mnemonic).unwrap_or_default(),
       &["menu"],
     )
     .color(color);
@@ -161,7 +188,6 @@ fn menu_row<'a>(
   let address = address.to_string();
   let menu_path = menu_path.map(|s| s.to_string());
   let submenu_id = item.id;
-  let children = item.submenu.clone();
 
   clickable(row_elem, move |_, _, _| {
     if has_submenu {
@@ -173,7 +199,7 @@ fn menu_row<'a>(
         });
       }
       let mut nav = shared.nav.lock().unwrap();
-      Arc::make_mut(&mut nav).push((submenu_id, children.clone()));
+      Arc::make_mut(&mut nav).push(submenu_id);
       Some(ItemMessage::Effect(id, ItemEffect::Redraw))
     } else {
       Some(ItemMessage::EffectAction(
@@ -282,12 +308,14 @@ impl Renderable for TrayRenderable {
         None => ("", None, empty_menu),
       };
 
-      let drilled = nav.last().is_some();
-      let frame_items: &[MenuItem] = if let Some((_, items)) = nav.last() {
-        items.as_slice()
-      } else {
-        tray_menu.submenus.as_slice()
-      };
+      let (frame_items, valid_depth) = resolve_submenu(tray_menu.submenus.as_slice(), &nav);
+      if valid_depth < nav.len() {
+        let mut guard = shared.nav.lock().unwrap();
+        if **guard == *nav {
+          Arc::make_mut(&mut guard).truncate(valid_depth);
+        }
+      }
+      let drilled = valid_depth > 0;
 
       if drilled {
         children.push(back_row(config, shared.clone(), id));

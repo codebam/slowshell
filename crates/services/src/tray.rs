@@ -97,6 +97,16 @@ pub fn run(
                 }
               });
             }
+            Some(TrayCmd::ActivateDefault { address, x, y }) => {
+              let client = client.clone();
+              tokio::spawn(async move {
+                if let Err(e) = client.activate(
+                  system_tray::client::ActivateRequest::Default { address, x, y },
+                ).await {
+                  eprintln!("[tray] activate default failed: {e}");
+                }
+              });
+            }
             Some(TrayCmd::AboutToShow { address, menu_path, submenu_id }) => {
               let client = client.clone();
               tokio::spawn(async move {
@@ -132,7 +142,16 @@ fn sync(client: &system_tray::client::Client, shared: &SharedTrayState, notify: 
   for (address, (item, menu)) in map.iter() {
     let pixmap = item.icon_pixmap.as_ref().and_then(|pm| {
       pm.iter()
-        .max_by_key(|p| p.width * p.height)
+        .filter(|p| {
+          if p.width <= 0 || p.height <= 0 {
+            return false;
+          }
+          let expected = (p.width as usize)
+            .checked_mul(p.height as usize)
+            .and_then(|px| px.checked_mul(4));
+          expected == Some(p.pixels.len())
+        })
+        .max_by_key(|p| i64::from(p.width) * i64::from(p.height))
         .map(|p| (p.width as u32, p.height as u32, argb_to_rgba(&p.pixels)))
     });
     let title = item.title.clone().unwrap_or_else(|| item.id.clone());

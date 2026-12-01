@@ -24,6 +24,11 @@ pub enum TrayCmd {
     menu_path: String,
     submenu_id: i32,
   },
+  ActivateDefault {
+    address: String,
+    x: i32,
+    y: i32,
+  },
   AboutToShow {
     address: String,
     menu_path: String,
@@ -31,14 +36,12 @@ pub enum TrayCmd {
   },
 }
 
-pub type NavFrame = (i32, Vec<system_tray::menu::MenuItem>);
-
 pub struct TrayState {
   pub state: Mutex<TrayStateInner>,
   pub revision: AtomicU64,
   pub selected: Mutex<Option<String>>,
   pub menus: Mutex<HashMap<String, Arc<system_tray::menu::TrayMenu>>>,
-  pub nav: Mutex<Arc<Vec<NavFrame>>>,
+  pub nav: Mutex<Arc<Vec<i32>>>,
   pub cmd_tx: tokio::sync::mpsc::UnboundedSender<TrayCmd>,
 }
 
